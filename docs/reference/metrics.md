@@ -197,7 +197,8 @@ state, so two replicas agree only in steady state.
 | `grid_metrics_auth_total` | counter | `result` | Gateway metrics scrape outcomes: `missing`, `allowed`, `unauthenticated`, `forbidden`, `overloaded`, and `api_error`. |
 | `grid_metrics_auth_in_flight` | gauge | | Kubernetes TokenReview and SubjectAccessReview requests currently running for scrapes. |
 | `grid_route_decisions_total` | counter | `site`, `cluster`, `reason` | Requests the gateway decided, by outcome. A refusal records an empty site and cluster. |
-| `grid_route_selections_total` | counter | `path` | Decisions by the path that produced them. |
+| `grid_route_epp_calls_total` | counter | `call`, `result` | Calls to the llm-d endpoint picker by `call` (`classify`, `outcome`, `snapshot`) and `result` (`ok`, `error`). A `classify` error means the gateway picked the site itself. |
+| `grid_route_selections_total` | counter | `path` | Sites the gateway picked itself, by the path that produced them. |
 | `grid_route_site_rho` | gauge | `site`, `cluster` | Smoothed saturation used by the draw: the comparator for an llm-d site, otherwise in-flight over the learned ceiling. |
 | `grid_route_site_rho_reported` | gauge | `site`, `cluster` | The EPP's own pool saturation, published with flow control on. For a site without an in-flight count, the comparator it is read by. Uncapped; `NaN` where neither exists. |
 | `grid_route_site_rho_derived` | gauge | `site`, `cluster` | The gateway's approximation from pool averages: the larger of KV share widened by spread over 0.8 and waiting plus held per unit over 5; uncapped; `NaN` without a KV share. |

@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use grid_client::{PollHandle, PollerConfig};
 use grid_signals::LoadStore;
 use praxis_core::config::InsecureOptions;
@@ -24,6 +24,7 @@ use crate::{
         validate_serving_candidates,
     },
     dial::{BACKEND_CA_BASE, Dials, GridIdentity, validate_dials},
+    epp::{Epp, SiteEntry, site_entries},
     health::ClusterHealth,
     pin::TagKey,
     prefix::{AffinitySettings, PrefixAffinity},
@@ -31,6 +32,7 @@ use crate::{
         AvailabilitySettings, DIAL_FILE, DialConfig, DialTransport, GridServingConfig, PeerServingConfig,
         dial_config_path, mount_revision, parse_dial_config, validate_peer,
     },
+    signals::{Over, llm_d::pool_load},
     snapshot::{self, Gauged, RouteSnapshot},
 };
 
@@ -87,6 +89,9 @@ pub struct Tuning {
     /// The prefix affinity settings each serving apply adopts.
     affinity: ArcSwap<AffinitySettings>,
 
+    /// The endpoint picker the filter asks, `None` when Grid picks sites itself.
+    epp: ArcSwapOption<Epp>,
+
     /// Bumped on every `set`, so a serving re-read notices a filter configured after it applied.
     generation: AtomicU64,
 
@@ -119,6 +124,16 @@ impl Tuning {
     /// The current prefix affinity settings.
     pub(crate) fn affinity(&self) -> Arc<AffinitySettings> {
         self.affinity.load_full()
+    }
+
+    /// Feed `epp` from now on, or no endpoint picker.
+    pub(crate) fn set_epp(&self, epp: Option<Arc<Epp>>) {
+        self.epp.store(epp);
+    }
+
+    /// The endpoint picker to feed.
+    pub(crate) fn epp(&self) -> Option<Arc<Epp>> {
+        self.epp.load_full()
     }
 
     /// How many times the tuning has been set.
@@ -596,6 +611,26 @@ impl Control {
             Arc::clone(&self.tuning),
             move || store.timeline_ms(),
         )
+    }
+
+    /// Every site as the endpoint picker is told of it, read now.
+    pub(crate) fn site_entries(&self) -> impl Fn() -> Vec<SiteEntry> + Send + 'static {
+        let store = Arc::clone(&self.store);
+        let snapshot = Arc::clone(&self.snapshot);
+        let topology = Arc::clone(&self.topology);
+        let tuning = Arc::clone(&self.tuning);
+        move || {
+            let availability = tuning.availability();
+            let over = Over {
+                now_ms: store.timeline_ms(),
+                window_ms: topology.load().load_window_ms,
+                horizon_ms: availability.room_after_ms,
+                queue_full: availability.queue_full,
+            };
+            site_entries(&snapshot.load(), |endpoint| {
+                pool_load(&store, &endpoint.site, &endpoint.cluster, over)
+            })
+        }
     }
 }
 

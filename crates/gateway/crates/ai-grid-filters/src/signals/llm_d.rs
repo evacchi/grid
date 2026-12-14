@@ -424,6 +424,48 @@ impl Mapped<'_> {
     }
 }
 
+/// A pool's load as an endpoint picker reads it: raw and per serving unit, absent when unmeasured.
+#[derive(Clone, Copy, Debug, Default, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PoolLoad {
+    /// Share of the KV cache committed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) kv_cache_usage: Option<f64>,
+    /// Requests running.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) running_requests: Option<f64>,
+    /// Requests waiting, those flow control holds included.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) waiting_queue_size: Option<f64>,
+}
+
+/// The load of the pool `cluster` at `site`, worst `over` the horizon behind its newest sample.
+pub(crate) fn pool_load(store: &LoadStore, site: &str, cluster: &str, over: Over) -> PoolLoad {
+    let mapped = Mapped {
+        store,
+        series: &Series::LLM_D,
+    };
+    let reading = mapped.read(site, cluster, over);
+    let age_ms = reading.sampled_at.map(|at| over.now_ms.saturating_sub(at).max(0));
+    let Some(age_ms) = age_ms.filter(|age| !reading.unready && *age <= over.window_ms) else {
+        return PoolLoad::default();
+    };
+
+    let key = LoadStore::key(site, cluster);
+    let lookback_ms = age_ms.saturating_add(over.horizon_ms);
+    let worst = |metrics| {
+        let metric = mapped.published(&key, metrics);
+        store.window_worst(&key, metric, over.now_ms, lookback_ms, LOWER_IS_BETTER)
+    };
+    // Held work is a count for the whole site, the queue an average over its units.
+    let held = reading.held.unwrap_or(0.0) / reading.units.unwrap_or(1.0).max(1.0);
+    PoolLoad {
+        kv_cache_usage: worst(mapped.series.saturation).and_then(as_share),
+        running_requests: worst(mapped.series.running).and_then(as_count),
+        waiting_queue_size: reading.queued.map(|queued| queued + held),
+    }
+}
+
 /// The store read under the llm-d mapping.
 impl SiteSignals for LoadStore {
     fn relay_heard_ms(&self) -> Option<i64> {
@@ -532,6 +574,40 @@ mod tests {
                 sampled_at: Some(1_000),
                 ..SiteReading::default()
             }
+        );
+    }
+
+    #[test]
+    fn a_pool_load_is_raw_per_unit_and_absent_once_stale() {
+        let store = LoadStore::new(Duration::from_secs(60));
+        for (metric, value) in [
+            ("llm_d_epp_average_queue_size", 0.5),
+            ("llm_d_epp_flow_control_queue_size", 3.0),
+            ("llm_d_epp_average_running_requests", 4.5),
+            ("llm_d_epp_average_kv_cache_utilization", 0.25),
+            ("llm_d_epp_ready_endpoints", 2.0),
+        ] {
+            let line = format!(r#"{metric}{{grid_site="a",grid_provider="pool-a"}} {value} 1000"#);
+            store.ingest_at(&line, 1_000, 1_000, "a");
+        }
+        assert_eq!(
+            pool_load(&store, "a", "pool-a", over(1_000, 30_000, 1.0)),
+            PoolLoad {
+                kv_cache_usage: Some(0.25),
+                running_requests: Some(4.5),
+                waiting_queue_size: Some(2.0),
+            },
+            "held work is spread over the units"
+        );
+        assert_eq!(
+            pool_load(&store, "a", "pool-a", over(31_001, 30_000, 1.0)),
+            PoolLoad::default(),
+            "a stale site has no load, not its last one"
+        );
+        assert_eq!(
+            pool_load(&store, "b", "pool-b", over(1_000, 30_000, 1.0)),
+            PoolLoad::default(),
+            "nor has one never heard from"
         );
     }
 

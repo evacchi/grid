@@ -11,6 +11,7 @@ mod control;
 mod decisions;
 mod descriptor;
 mod dial;
+mod epp;
 #[cfg(test)]
 mod flow;
 mod geo;
@@ -56,7 +57,7 @@ pub use signals::{Over, SiteReading, SiteSignals};
 pub use snapshot::RouteSnapshot;
 
 /// Grid counters the gateway emits, with the help text a scrape shows.
-const COUNTER_HELP: [(&str, &str); 16] = [
+const COUNTER_HELP: [(&str, &str); 17] = [
     (
         "grid_route_decisions_total",
         "Requests the gateway decided, by outcome. A refusal records an empty site and cluster.",
@@ -64,6 +65,10 @@ const COUNTER_HELP: [(&str, &str); 16] = [
     (
         "grid_route_selections_total",
         "Decisions by the path that produced them.",
+    ),
+    (
+        "grid_route_epp_calls_total",
+        "Calls to the llm-d endpoint picker by call and result. A classify error means the gateway picked the site itself.",
     ),
     (
         "grid_route_fenced_total",

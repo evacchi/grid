@@ -54,6 +54,8 @@ dependencies = [
  "grid-client",
  "grid-signals",
  "http",
+ "http-body-util",
+ "hyper-util",
  "lru 0.19.2",
  "metrics",
  "percent-encoding",

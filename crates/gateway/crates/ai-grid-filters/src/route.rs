@@ -36,6 +36,7 @@ use crate::{
     control::Tuning,
     decisions::{FenceCause, Refused, SiteDecisions},
     descriptor::{AdmissionState, CapabilityKind, RouteCandidate, validate_model_header},
+    epp::{Ask, Endpoint, Epp, EppSettings},
     geo::{Fence, FenceConfig, FenceMode, Fencing, SovereigntyConfig, Zones},
     health::{Admission, ClusterHealth},
     pin::{self, Collection, Pushed, StatePath, TagKey, Tagger},
@@ -288,6 +289,11 @@ struct GridSiteRouteConfig {
     /// How strongly a conversation keeps to the site holding its prompt.
     #[serde(default)]
     prefix_affinity: AffinitySettings,
+
+    /// The llm-d endpoint picker that ranks the sites. Without one, or while it gives no
+    /// answer, Grid picks the site itself.
+    #[serde(default)]
+    epp: Option<EppSettings>,
 }
 
 /// How a cluster's endpoints are dialed, as its `load_balancer` cluster declares.
@@ -402,6 +408,9 @@ pub(crate) struct GridSiteRouteFilter {
 
     /// Declared clusters, `None` when the config does not list them.
     clusters: Option<HashSet<Arc<str>>>,
+
+    /// The endpoint picker, `None` when Grid picks sites itself.
+    epp: Option<Arc<Epp>>,
 }
 
 impl GridSiteRouteFilter {
@@ -439,7 +448,14 @@ impl GridSiteRouteFilter {
         // A tag key the block names must load here, where praxis refuses a bad config, or every
         // serving reload after it would fail on the same path.
         drop(crate::control::load_tag_key(&cfg.prefix_affinity)?);
+        let epp = cfg
+            .epp
+            .map(Epp::new)
+            .transpose()
+            .map_err(|error| tuned(error.to_string()))?
+            .map(Arc::new);
         tuning.set(cfg.availability, cfg.prefix_affinity);
+        tuning.set_epp(epp.clone());
         let declared = cfg.clusters;
         tracing::info!(
             "grid_site_route: choosing sites by the nearer measured capacity or provider-reported limit: two choices among 3 or \
@@ -453,6 +469,7 @@ impl GridSiteRouteFilter {
             turn: AtomicUsize::new(random_seed()),
             health,
             clusters: declared.map(|clusters| clusters.iter().map(|cluster| Arc::from(cluster.name())).collect()),
+            epp,
         }))
     }
 
@@ -514,6 +531,63 @@ impl GridSiteRouteFilter {
                 FenceCause::OutsideZones.record(true);
             }
             refuse(reason, model, turn)
+        })
+    }
+
+    /// The site Grid itself picks, and whether its dial admits the request.
+    fn place<'snap>(
+        &self,
+        snapshot: &'snap RouteSnapshot,
+        model: &str,
+        scope: Scope<'_>,
+    ) -> Result<(Pick<'snap>, Admission), FilterAction> {
+        let pick = self.choose(snapshot, model, scope, None)?;
+        Ok(match admission(pick.candidate) {
+            // Another request probes this down dial: pick elsewhere when anywhere else routes.
+            Admission::Busy => match self.choose(snapshot, model, scope, Some(&pick.candidate.cluster)) {
+                Ok(other) if other.candidate.selection_group == pick.candidate.selection_group => {
+                    let admitted = admission(other.candidate);
+                    (other, admitted)
+                },
+                Ok(_) | Err(_) => (pick, Admission::Busy),
+            },
+            admitted @ (Admission::Open | Admission::Probe) => (pick, admitted),
+        })
+    }
+
+    /// The site the endpoint picker ranks best for `ask`, or `None` to let Grid pick.
+    ///
+    /// Grid keeps every rule on where a request may go: the picker sees only sites that pass,
+    /// and an answer naming any other is ignored.
+    async fn ranked<'snap>(
+        &self,
+        snapshot: &'snap RouteSnapshot,
+        ask: Ask<'_>,
+        fence: Option<&Fencing<'_>>,
+    ) -> Option<Ranked<'snap>> {
+        let epp = self.epp.as_ref()?;
+        if snapshot.is_shedding(ask.model, grid_signals::now_ms()) {
+            return None;
+        }
+        let sites = rankable(snapshot, ask.model, |candidate| {
+            has_route(candidate, self.clusters.as_ref()) && fence.is_none_or(|fence| fence.allows(candidate))
+        });
+        if sites.is_empty() {
+            return None;
+        }
+        let allowed: Vec<Endpoint> = sites.iter().map(|(candidate, ..)| endpoint(candidate)).collect();
+
+        let ranking = epp.rank(ask, &allowed).await?;
+        let best = ranking
+            .sites
+            .iter()
+            .find_map(|best| allowed.iter().position(|site| site == best))?;
+        let site = sites.get(best).copied()?;
+        let admitted = admission(site.0);
+        (admitted != Admission::Busy).then(|| Ranked {
+            pick: Pick::new(site, false),
+            admitted,
+            outcome: ranking.outcome,
         })
     }
 
@@ -738,6 +812,18 @@ impl GridSiteRouteFilter {
         )))
     }
 
+    /// Tell the endpoint picker which site took the request `id`, without delaying the answer.
+    fn report(&self, id: String, served: Option<&(Arc<str>, Arc<str>)>, status: Option<http::StatusCode>) {
+        let (Some(epp), Some((site, cluster)), Some(status)) = (self.epp.clone(), served, status) else {
+            return;
+        };
+        let endpoint = Endpoint {
+            site: Arc::clone(site),
+            cluster: Arc::clone(cluster),
+        };
+        let _detached = tokio::spawn(async move { epp.report(&id, &endpoint, status).await });
+    }
+
     /// Confirm or withdraw the recorded prefix by the response status, and start
     /// tagging a Responses API answer's ids with the site that served it.
     fn settle(&self, ctx: &mut HttpFilterContext<'_>) -> Result<(), FilterError> {
@@ -779,6 +865,10 @@ impl GridSiteRouteFilter {
         }
         // Keep the selected route after releasing the mutable borrow of filter state in `ctx`.
         let served = state.served.clone();
+        // The EPP learns where a prompt is only from a site that took it.
+        if let Some(id) = state.outcome.take().filter(|_| success) {
+            self.report(id, served.as_ref(), status);
+        }
         // A success means the site took the request, not that it cached the prompt yet:
         // headers can precede scheduling. A site that failed loses the prefix.
         if let Some((keys, cluster)) = state.recorded.take() {
@@ -977,7 +1067,7 @@ impl HttpFilter for GridSiteRouteFilter {
             let enabled = self.affinity.settings.load().enabled;
             let key = self.affinity.tag_key.load_full();
             let path = ctx.request.uri.path();
-            let state = if body.as_ref().is_some_and(|bytes| bytes.len() > INLINE_BODY) {
+            let mut state = if body.as_ref().is_some_and(|bytes| bytes.len() > INLINE_BODY) {
                 // A large body can take tens of milliseconds to key, too long for a request worker.
                 let (path, mut taken) = (path.to_owned(), body.take());
                 let read = tokio::task::spawn_blocking(move || {
@@ -992,6 +1082,9 @@ impl HttpFilter for GridSiteRouteFilter {
             } else {
                 read_body(path, body, enabled, key.as_deref())
             };
+            if self.epp.is_some() && state.pinned.is_none() && Api::from_path(ctx.request.uri.path()).is_some() {
+                state.prompt.clone_from(body);
+            }
             ctx.insert_filter_state(state);
         }
         Ok(FilterAction::Continue)
@@ -1058,20 +1151,25 @@ impl HttpFilter for GridSiteRouteFilter {
             keys: keys.as_ref(),
             fence: fence.as_ref(),
         };
-        let pick = match self.choose(&snapshot, model, scope, None) {
-            Ok(pick) => pick,
-            Err(answer) => return Ok(answer),
-        };
-        let (pick, admitted) = match admission(pick.candidate) {
-            // Another request probes this down dial: pick elsewhere when anywhere else routes.
-            Admission::Busy => match self.choose(&snapshot, model, scope, Some(&pick.candidate.cluster)) {
-                Ok(other) if other.candidate.selection_group == pick.candidate.selection_group => {
-                    let admitted = admission(other.candidate);
-                    (other, admitted)
-                },
-                Ok(_) | Err(_) => (pick, Admission::Busy),
+        let prompt = ctx
+            .get_filter_state_mut::<RouteState>()
+            .and_then(|state| state.prompt.take());
+        let ranked = match prompt {
+            Some(body) => {
+                let path = ctx.request.uri.path();
+                self.ranked(&snapshot, Ask { path, model, body }, fence.as_ref()).await
             },
-            admitted @ (Admission::Open | Admission::Probe) => (pick, admitted),
+            None => None,
+        };
+        let (pick, admitted) = match ranked {
+            Some(ranked) => {
+                with_state(ctx, |state| state.outcome = ranked.outcome);
+                (ranked.pick, ranked.admitted)
+            },
+            None => match self.place(&snapshot, model, scope) {
+                Ok(placed) => placed,
+                Err(answer) => return Ok(answer),
+            },
         };
         if let Some(fence) = fence.as_ref() {
             fence.audit(pick.candidate);
@@ -1153,6 +1251,10 @@ struct RouteState {
     served: Option<(Arc<str>, Arc<str>)>,
     /// The prompt's keys, before the model is folded in.
     keys: Option<PrefixKeys>,
+    /// The body to rank sites for, kept only with an endpoint picker and dropped once asked.
+    prompt: Option<Bytes>,
+    /// The endpoint picker's id for this request, to report who took it.
+    outcome: Option<String>,
     /// The keys recorded at the chosen cluster, for the response to confirm or withdraw.
     recorded: Option<(PrefixKeys, Arc<str>)>,
     /// Where a stored response pins the request.
@@ -1359,6 +1461,46 @@ impl<'snap> Pick<'snap> {
             decisions,
         }
     }
+}
+
+/// The endpoint picker's choice.
+struct Ranked<'snap> {
+    /// The site.
+    pick: Pick<'snap>,
+    /// Whether its dial admits the request.
+    admitted: Admission,
+    /// The id to report the outcome under.
+    outcome: Option<String>,
+}
+
+/// `candidate` as the endpoint picker names it.
+fn endpoint(candidate: &RouteCandidate) -> Endpoint {
+    Endpoint {
+        site: Arc::clone(&candidate.site),
+        cluster: Arc::clone(&candidate.cluster),
+    }
+}
+
+/// The sites an endpoint picker may rank for `model`: the healthy, reporting ones of the first
+/// selection group, without the full ones while any other is left. Empty when only a fallback is.
+fn rankable<'snap>(
+    snapshot: &'snap RouteSnapshot,
+    model: &str,
+    routable: impl Fn(&RouteCandidate) -> bool,
+) -> Vec<Site<'snap>> {
+    let healthy =
+        matching(snapshot, CapabilityKind::InferenceModel, model, &routable).filter(|(_, score, _)| !score.is_nan());
+    let Some(group) = healthy.clone().map(|(candidate, ..)| candidate.selection_group).min() else {
+        return Vec::new();
+    };
+    let mut sites: Vec<Site<'snap>> = healthy
+        .filter(|(candidate, ..)| candidate.selection_group == group && !candidate.silent)
+        .map(|(candidate, score, decisions)| (candidate, decisions, score))
+        .collect();
+    if sites.iter().any(|(candidate, ..)| candidate.full != Some(true)) {
+        sites.retain(|(candidate, ..)| candidate.full != Some(true));
+    }
+    sites
 }
 
 /// The router's own answer to a request it cannot route: a response, not a rejection,
@@ -1849,6 +1991,58 @@ pub(crate) mod tests {
         candidates
     }
 
+    /// The sites an endpoint picker may rank for `llama` in `snapshot`.
+    fn rankable_sites(snapshot: &RouteSnapshot) -> Vec<&str> {
+        rankable(snapshot, "llama", |_| true)
+            .iter()
+            .map(|(candidate, ..)| &*candidate.site)
+            .collect()
+    }
+
+    #[test]
+    fn the_endpoint_picker_ranks_only_sites_grid_would_use() {
+        let mut snapshot = queued(&[("a", 0.0, OPEN), ("b", 1.0, OPEN), ("c", 2.0, OPEN)]);
+        assert_eq!(rankable_sites(&snapshot), ["a", "b", "c"], "every healthy site");
+
+        snapshot.candidates[0].silent = true;
+        assert_eq!(rankable_sites(&snapshot), ["b", "c"], "not a silent one");
+
+        snapshot.candidates[1].full = Some(true);
+        assert_eq!(
+            rankable_sites(&snapshot),
+            ["c"],
+            "not a full one while another has room"
+        );
+
+        snapshot.candidates[2].full = Some(true);
+        assert_eq!(rankable_sites(&snapshot), ["b", "c"], "the full ones when all are");
+
+        snapshot.candidates[2].selection_group = 1;
+        assert_eq!(rankable_sites(&snapshot), ["b"], "only the first selection group");
+
+        snapshot.scores = vec![f64::NAN; 3];
+        assert!(
+            rankable_sites(&snapshot).is_empty(),
+            "Grid handles a grid with every site down"
+        );
+    }
+
+    #[test]
+    fn an_endpoint_picker_off_this_host_is_refused() {
+        let tuning = Tuning::default();
+        let error = build_tuned_filter("epp: {address: '10.0.0.1:9090'}", &tuning)
+            .err()
+            .expect("prompts would cross the network in the clear");
+        assert!(error.to_string().contains("loopback"), "{error}");
+        assert!(tuning.epp().is_none(), "a refused block sets nothing");
+
+        build_tuned_filter("epp: {address: '127.0.0.1:9090'}", &tuning).expect("loopback loads");
+        assert!(tuning.epp().is_some(), "the feed sees the picker");
+
+        build_tuned_filter("{}", &tuning).expect("no picker loads");
+        assert!(tuning.epp().is_none(), "dropping the block stops the feed");
+    }
+
     #[test]
     fn selection_groups_hold_fallback_until_preferred_cannot_accept_new_work() {
         let mut preferred = one("llama", "east", "pool-east", AdmissionState::NewAndExisting);
@@ -1916,6 +2110,7 @@ pub(crate) mod tests {
             snapshot: Arc::new(ArcSwap::from_pointee(snapshot)),
             health: Arc::default(),
             clusters: None,
+            epp: None,
             model_header: http::header::HeaderName::from_static("x-model"),
             sovereignty: None,
             affinity: Arc::new(affinity),
@@ -5083,6 +5278,7 @@ pub(crate) mod tests {
             snapshot,
             health,
             clusters: None,
+            epp: None,
             model_header: http::header::HeaderName::from_static("x-model"),
             sovereignty: None,
             affinity: Arc::default(),

@@ -112,6 +112,33 @@ fields of the filter's `availability` block, set from the chart's
 `GRID_SIGNALS_SCRAPE_INTERVAL_SECS` (default 1) sets how often it scrapes its EPP, and
 `metricsConfig.staleMetricsSeconds` how long a failing scrape keeps the last readiness.
 
+## Ranking sites with an llm-d EPP
+
+Experimental and off by default. With an `epp` block, `grid_site_route` asks an llm-d endpoint
+picker to rank the sites instead of weighing load and prefix matches itself:
+
+```yaml
+- filter: grid_site_route
+  epp:
+    address: 127.0.0.1:9090
+```
+
+| Field | Default | Meaning |
+|---|---|---|
+| `address` | required | The EPP's metrics address. Loopback only: the API takes prompts and has no authentication. |
+| `timeout_ms` | 50 | Longest a request waits for the EPP before the gateway picks the site itself. |
+| `push_interval_ms` | 1000 | How often the gateway pushes every site's load to the EPP. |
+
+Run one EPP beside each gateway replica. It needs the snapshot, classify and outcome APIs, which
+are not in an llm-d release yet. The chart does not render the block or the EPP.
+
+The gateway still decides where a request may go: admission, sovereignty, selection group,
+health, silence, fullness, shedding and stored-state pins. The EPP ranks only the sites left, and
+an answer naming any other is ignored. It learns a prompt's site only from a successful answer.
+
+Without a usable answer, the gateway picks as described above. It keeps its own prefix index
+current for that. While pushes fail, requests do not wait for the EPP.
+
 ## What to watch
 
 `grid_route_site_ceiling_soft`, `grid_route_site_ceiling_hard`, `grid_route_site_ceiling`,

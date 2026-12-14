@@ -387,6 +387,9 @@ pub struct GridRuntime {
     /// The filter's tuning, set when the filter is built and read by the control step.
     tuning: Arc<Tuning>,
 
+    /// Stops the endpoint picker's feed when the runtime drops.
+    _epp_feed: tokio::sync::oneshot::Sender<()>,
+
     /// Stops the health tick when the runtime drops.
     _health_tick: std::sync::mpsc::Sender<()>,
 }
@@ -552,6 +555,8 @@ pub(crate) fn start_runtime_with(
     }
     let health_tick = tick_health(control.health(), control.refresh(), control.store())
         .map_err(|error| -> FilterError { format!("grid: spawning the health tick: {error}").into() })?;
+    let epp_feed = crate::epp::spawn_feed(control.tuning(), control.site_entries())
+        .map_err(|error| -> FilterError { format!("grid: spawning the EPP feed: {error}").into() })?;
     let (snapshot, affinity, health, tuning) = (
         control.snapshot(),
         control.affinity(),
@@ -568,6 +573,7 @@ pub(crate) fn start_runtime_with(
         tuning,
         control,
         watcher: None,
+        _epp_feed: epp_feed,
         _health_tick: health_tick,
     })
 }

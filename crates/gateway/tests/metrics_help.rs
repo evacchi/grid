@@ -7,8 +7,9 @@
 #[expect(clippy::expect_used, reason = "tests")]
 mod tests {
     /// Names `describe_metrics` documents, which a scrape must explain.
-    const DOCUMENTED: [&str; 46] = [
+    const DOCUMENTED: [&str; 47] = [
         "grid_route_decisions_total",
+        "grid_route_epp_calls_total",
         "grid_route_fenced_total",
         "grid_route_selections_total",
         "grid_route_prefix_affinity_total",
@@ -83,6 +84,7 @@ mod tests {
         ai_grid_filters::describe_metrics();
 
         metrics::counter!("grid_route_decisions_total").increment(1);
+        metrics::counter!("grid_route_epp_calls_total", "call" => "classify", "result" => "ok").increment(1);
         metrics::counter!("grid_route_fenced_total", "cause" => "zone_required", "enforced" => "true").increment(1);
         metrics::counter!("grid_route_selections_total", "path" => "cross_site").increment(1);
         metrics::counter!("grid_route_prefix_affinity_total", "outcome" => "hit").increment(1);
@@ -143,12 +145,13 @@ mod tests {
     /// emit sites out of the source instead.
     #[test]
     fn every_emitted_grid_metric_is_documented() {
-        const SOURCES: [&str; 9] = [
+        const SOURCES: [&str; 10] = [
             include_str!("../crates/ai-grid-filters/src/snapshot.rs"),
             include_str!("../crates/ai-grid-filters/src/signals.rs"),
             include_str!("../crates/ai-grid-filters/src/decisions.rs"),
             include_str!("../crates/ai-grid-filters/src/control.rs"),
             include_str!("../crates/ai-grid-filters/src/dial.rs"),
+            include_str!("../crates/ai-grid-filters/src/epp.rs"),
             include_str!("../crates/ai-grid-filters/src/health.rs"),
             include_str!("../crates/ai-grid-filters/src/provider.rs"),
             include_str!("../crates/ai-grid-filters/src/prefix/affinity.rs"),
