@@ -1,0 +1,68 @@
+apiVersion: llm-d.ai/v1
+kind: EndpointPickerConfig
+plugins:
+  - type: snapshot-source
+    parameters:
+      maxAge: 10s
+  - type: snapshot-extractor
+  - type: single-profile-handler
+  - type: allowed-endpoints-screener
+  - type: endpoint-health-filter
+    parameters:
+      pollSource: snapshot-source
+      pollFailureThreshold: 2
+      pollFailureDuration: 1s
+  # Drops sites with stale metrics. Keep the threshold above the push interval.
+  - type: utilization-detector
+    parameters:
+      queueDepthThreshold: 1000000
+      kvCacheUtilThreshold: 1
+      metricsStalenessThreshold: 2s
+  - type: inflight-load-producer
+  - type: approx-prefix-cache-producer
+  - type: prefix-cache-affinity-filter
+    parameters:
+      affinityThreshold: 0.6
+      deepestOnly: true
+      maxTTFTPenaltyMs: 60000
+      queueWaitKVCacheThreshold: 0.000001
+      peakPrefillThroughput: 667
+  - type: endpoint-attribute-scorer
+    name: site-queue
+    parameters:
+      attributeKey: WaitingQueueSize
+      algorithm:
+        type: linear_lower_is_better
+        normalization:
+          fixedRange:
+            min: 0
+            max: 10
+  - type: endpoint-attribute-scorer
+    name: site-kv-cache
+    parameters:
+      attributeKey: KVCacheUsagePercent
+      algorithm:
+        type: linear_lower_is_better
+        normalization:
+          fixedRange:
+            min: 0
+            max: 1
+  - type: weighted-random-picker
+schedulingProfiles:
+  - name: default
+    plugins:
+      - pluginRef: endpoint-health-filter
+      - pluginRef: utilization-detector
+      - pluginRef: prefix-cache-affinity-filter
+      - pluginRef: site-queue
+      - pluginRef: site-kv-cache
+      - pluginRef: weighted-random-picker
+dataLayer:
+  injectDefaults: false
+  discovery:
+    endpoints:
+      pluginRef: snapshot-source
+  sources:
+    - pluginRef: snapshot-source
+      extractors:
+        - pluginRef: snapshot-extractor

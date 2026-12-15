@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Grid site routing with an llm-d EPP</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <div>
+    <h1>Grid site routing with an llm-d EPP</h1>
+    <p class="subtitle">The same conversations through two Grid gateways: one asks the EPP which site to use, one picks on its own.</p>
+  </div>
+  <div class="conn"><span id="connDot" class="dot dot-down"></span><span id="connText">connecting&hellip;</span></div>
+</header>
+
+<main>
+  <section class="topology">
+    <div class="panel controls">
+      <h2>Users</h2>
+      <div class="buttons">
+        <button id="startBtn" class="primary">Start</button>
+        <button id="stopBtn">Stop</button>
+        <button id="clearBtn" title="Clear the turns and figures shown; the clusters are untouched">Clear</button>
+      </div>
+      <label>Conversations per gateway <output id="convOut"></output>
+        <input id="conv" type="range" min="1" max="24" step="1"></label>
+      <label>Pause between turns <output id="thinkOut"></output>
+        <input id="think" type="range" min="0" max="5000" step="100"></label>
+      <label>Words per message <output id="wordsOut"></output>
+        <input id="words" type="range" min="20" max="600" step="10"></label>
+      <label>Turns per conversation <output id="turnsOut"></output>
+        <input id="turns" type="range" min="2" max="30" step="1"></label>
+      <p class="note">Each message adds its words to the conversation, so later turns resend a longer prompt. A site that holds the prompt in its KV cache skips the prefill.</p>
+    </div>
+
+    <div class="arrow">&rarr;</div>
+
+    <div class="col">
+      <div class="panel gateway epp">
+        <h2>Grid + EPP <span id="eppPill" class="pill">EPP running</span></h2>
+        <p class="note">Grid decides which sites a request may use. The EPP beside it picks one, by where the prompt is cached and how loaded each site is.</p>
+        <div class="kv"><span>EPP picked</span><b id="eppRanked">0</b></div>
+        <div class="kv"><span>Grid picked itself</span><b id="eppFallback">0</b></div>
+        <button id="pauseBtn">Pause the EPP</button>
+      </div>
+      <div class="panel gateway own">
+        <h2>Grid alone</h2>
+        <p class="note">Today's routing: Grid keeps a conversation on the site that holds its prompt, otherwise weighs load.</p>
+        <div class="kv"><span>Grid picked</span><b id="ownPicked">0</b></div>
+      </div>
+    </div>
+
+    <div class="arrow">&rarr;</div>
+
+    <div class="col" id="sites"></div>
+  </section>
+
+  <section class="cohorts">
+    <div class="panel cohort" data-cohort="epp">
+      <h2>Grid + EPP</h2>
+      <div class="tiles"></div>
+      <div class="lanes"></div>
+    </div>
+    <div class="panel cohort" data-cohort="own">
+      <h2>Grid alone</h2>
+      <div class="tiles"></div>
+      <div class="lanes"></div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <h2>Time to first token, every turn <span class="legend"><i class="sw epp"></i>Grid + EPP <i class="sw own"></i>Grid alone</span></h2>
+    <canvas id="chart" height="220"></canvas>
+  </section>
+
+  <section class="panel try">
+    <h2>Try this</h2>
+    <ol>
+      <li><b>Watch it settle.</b> Both gateways spread new conversations across the sites. Solid squares are turns whose prompt the site already held.</li>
+      <li><b>Pause the EPP.</b> Its gateway keeps serving: after 50 ms without an answer it picks the site itself, and &ldquo;Grid picked itself&rdquo; climbs. Resume it and the EPP takes over within a second.</li>
+      <li><b>Empty a site&rsquo;s cache.</b> Its conversations prefill again; watch which gateway moves them and how the wait changes.</li>
+      <li><b>Add conversations</b> past what the two sites can run at once (4 each). Queues build, and keeping a conversation where its prompt is cached competes with spreading load.</li>
+    </ol>
+  </section>
+
+  <p class="key">
+    <i class="cell site-pool-a hit"></i>pool-a, prompt cached
+    <i class="cell site-pool-a"></i>pool-a, prefilled
+    <i class="cell site-pool-b hit"></i>pool-b, prompt cached
+    <i class="cell site-pool-b"></i>pool-b, prefilled
+    <i class="cell hop site-pool-b"></i>moved site
+    <i class="cell failed"></i>failed
+    &nbsp;&middot;&nbsp; Figures cover the last 60 seconds.
+  </p>
+</main>
+
+<template id="siteTpl">
+  <div class="panel site">
+    <h2><span class="name"></span> <span class="tag">model server</span></h2>
+    <div class="bar"><span>Running</span><div><i class="running"></i></div><b class="runningVal"></b></div>
+    <div class="bar"><span>Waiting</span><div><i class="waiting"></i></div><b class="waitingVal"></b></div>
+    <div class="bar"><span>KV cache</span><div><i class="kv"></i></div><b class="kvVal"></b></div>
+    <div class="full"></div>
+    <button class="restart" title="Restart the server: it comes back with an empty cache">Empty its cache</button>
+  </div>
+</template>
+
+<script src="app.js"></script>
+</body>
+</html>
