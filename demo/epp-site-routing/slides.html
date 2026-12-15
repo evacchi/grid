@@ -1,0 +1,268 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Grid site routing with an llm-d EPP</title>
+<style>
+  :root { --ink: #1d2330; --dim: #667085; --line: #e3e6eb; --epp: #7a4fd6; --a: #2f7fd1; --b: #e08a1e; --ok: #2e9d5b; --bad: #d14343; }
+  html, body { margin: 0; height: 100%; background: #e9ecf1; overflow: hidden; }
+  body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--ink); }
+  .stage { position: absolute; left: 50%; top: 50%; width: 1600px; height: 900px; transform-origin: 0 0; }
+  .slide { position: absolute; inset: 0; background: #fff; box-shadow: 0 4px 24px rgba(0,0,0,.12); padding: 80px 90px; box-sizing: border-box; display: none; flex-direction: column; justify-content: center; }
+  .slide.top { justify-content: flex-start; }
+  .slide.on { display: flex; }
+  h1 { font-size: 60px; margin: 0 0 14px; letter-spacing: -.5px; }
+  h2 { font-size: 50px; margin: 0 0 12px; letter-spacing: -.3px; }
+  .lead { font-size: 28px; line-height: 1.4; color: var(--dim); margin: 0 0 44px; max-width: 1400px; }
+  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 40px; }
+  .card { border: 2px solid var(--line); border-radius: 16px; padding: 30px 34px 36px; }
+  .card h3 { margin: 0 0 16px; font-size: 30px; }
+  ul { margin: 0; padding-left: 28px; font-size: 26px; line-height: 1.5; }
+  li { margin: 6px 0; }
+  li span, .dim { color: var(--dim); }
+  code { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: .88em; background: #f2f4f7; padding: 1px 6px; border-radius: 5px; }
+  .grid { border-top: 6px solid var(--ink); }
+  .epp { border-top: 6px solid var(--epp); }
+  .foot { margin-top: 60px; font-size: 22px; color: var(--dim); }
+  .num { position: absolute; right: 36px; bottom: 26px; font-size: 16px; color: #9aa3b2; }
+  table { border-collapse: collapse; font-size: 26px; width: 100%; }
+  th, td { text-align: left; padding: 18px 16px; border-bottom: 1px solid var(--line); }
+  th { color: var(--dim); font-weight: 600; font-size: 20px; }
+  td.win { color: var(--ok); font-weight: 650; }
+  .steps { display: grid; grid-template-columns: repeat(5, 1fr); gap: 18px; margin-top: 10px; }
+  .step { border-radius: 14px; padding: 26px 24px; background: #f8f9fb; font-size: 24px; line-height: 1.4; }
+  .step b { display: block; font-size: 17px; color: var(--dim); letter-spacing: .5px; text-transform: uppercase; margin-bottom: 8px; }
+  .step.e { background: #f5f1fd; }
+  .who { font-size: 17px; font-weight: 700; margin-top: 12px; }
+  .who.g { color: var(--ink); } .who.e { color: var(--epp); }
+  .callout { margin-top: 44px; border-left: 6px solid var(--bad); background: #fdf3f3; padding: 22px 28px; border-radius: 8px; font-size: 25px; line-height: 1.4; }
+  .diagram { width: 100%; flex: 1; min-height: 0; }
+  /* diagram text */
+  
+  html, body { margin: 0; height: 100%; background: #e9ecf1; }
+  body { display: flex; align-items: center; justify-content: center; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+  .title { font-size: 46px; font-weight: 700; fill: #1d2330; }
+  .sub { font-size: 22px; fill: #667085; }
+  .h { font-size: 22px; font-weight: 650; fill: #1d2330; }
+  .t { font-size: 18px; fill: #1d2330; }
+  .d { font-size: 16px; fill: #667085; }
+  .lbl { font-size: 16px; font-weight: 600; }
+  .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 15px; }
+
+</style>
+</head>
+<body>
+<div class="stage" id="stage">
+
+<section class="slide">
+  <h1>Grid site routing with an llm-d EPP</h1>
+  <p class="lead">Grid already picks a site for each inference request, with its own load and prefix-cache logic. llm-d's EPP does the same scoring, better and maintained upstream. Can Grid hand the ranking to the EPP without giving up control of where traffic may go?</p>
+  <div class="cols">
+    <div class="card grid">
+      <h3>Grid keeps</h3>
+      <ul>
+        <li>Which sites a request may use <span>(sovereignty, zones, selection groups)</span></li>
+        <li>Health, silence, full sites, shedding, admission</li>
+        <li>Dialing the site over mTLS</li>
+        <li>Its own picker, as the fallback</li>
+      </ul>
+    </div>
+    <div class="card epp">
+      <h3>The EPP does</h3>
+      <ul>
+        <li>Ranks only the sites Grid allows</li>
+        <li>Prefix-cache affinity, queue and KV-cache scores</li>
+        <li>Learns from outcomes Grid reports</li>
+        <li>Nothing else: no proxying, no pods, no dialing</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section class="slide top">
+  <h2>How it is deployed</h2>
+  <svg class="diagram" viewBox="60 170 1490 690" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1d2330"/></marker>
+    <marker id="p" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#7a4fd6"/></marker>
+  </defs>
+
+  <!-- pool-a site -->
+  <rect x="70" y="180" width="900" height="560" rx="18" fill="#f4f8fd" stroke="#2f7fd1" stroke-width="2"/>
+  <text x="96" y="216" class="h" fill="#2f7fd1">pool-a</text>
+
+  <!-- gateway pod -->
+  <rect x="100" y="240" width="560" height="300" rx="14" fill="#fff" stroke="#c9cfd8" stroke-width="2"/>
+  <text x="122" y="272" class="d">grid-epp-gateway pod</text>
+
+  <rect x="124" y="290" width="230" height="226" rx="12" fill="#f8f9fb" stroke="#5b6575" stroke-width="2"/>
+  <text x="144" y="324" class="h">praxis</text>
+  <text x="144" y="352" class="d">grid_site_route</text>
+  <text x="144" y="392" class="t">Which sites may</text>
+  <text x="144" y="414" class="t">take it? (sovereignty,</text>
+  <text x="144" y="436" class="t">health, full sites)</text>
+  <text x="144" y="476" class="t">Then dial the site</text>
+  <text x="144" y="498" class="t">over mTLS.</text>
+
+  <rect x="406" y="290" width="230" height="226" rx="12" fill="#f5f1fd" stroke="#7a4fd6" stroke-width="2"/>
+  <text x="426" y="324" class="h" fill="#7a4fd6">llm-d EPP</text>
+  <text x="426" y="352" class="d">sidecar, 127.0.0.1:9090</text>
+  <text x="426" y="392" class="t">Ranks the allowed</text>
+  <text x="426" y="414" class="t">sites by prefix cache,</text>
+  <text x="426" y="436" class="t">queue and KV cache.</text>
+  <text x="426" y="476" class="t">No pods, no</text>
+  <text x="426" y="498" class="t">InferencePool.</text>
+
+  <!-- calls between praxis and the EPP -->
+  <g stroke="#7a4fd6" stroke-width="2" fill="none">
+    <line x1="354" y1="380" x2="404" y2="380" marker-end="url(#p)"/>
+    <line x1="354" y1="420" x2="404" y2="420" marker-end="url(#p)"/>
+    <line x1="404" y1="460" x2="356" y2="460" marker-end="url(#p)"/>
+  </g>
+
+  <!-- legend of calls -->
+  <rect x="100" y="562" width="560" height="156" rx="12" fill="#fff" stroke="#e3e6eb"/>
+  <text x="122" y="594" class="lbl" fill="#7a4fd6">every 1 s</text>
+  <text x="230" y="594" class="mono">POST /v1/snapshots</text>
+  <text x="122" y="616" class="d">sites and Grid's load per site</text>
+  <text x="122" y="652" class="lbl" fill="#7a4fd6">per request</text>
+  <text x="230" y="652" class="mono">POST /v1/classify  allowed: pool-a, pool-b</text>
+  <text x="122" y="674" class="d">50 ms timeout; no answer → Grid picks the site itself</text>
+  <text x="122" y="704" class="lbl" fill="#7a4fd6">on response</text>
+  <text x="230" y="704" class="mono">POST /v1/outcomes/{id}</text>
+
+  <!-- pool-a's own serving stack -->
+  <rect x="700" y="240" width="240" height="300" rx="14" fill="#fff" stroke="#c9cfd8" stroke-width="2"/>
+  <text x="722" y="272" class="d">pool-a serving</text>
+  <rect x="722" y="290" width="196" height="56" rx="10" fill="#f8f9fb" stroke="#c9cfd8"/>
+  <text x="738" y="324" class="t">provider gateway</text>
+  <rect x="722" y="372" width="196" height="56" rx="10" fill="#f8f9fb" stroke="#c9cfd8"/>
+  <text x="738" y="398" class="t">site EPP</text>
+  <text x="738" y="418" class="d">picks a pod</text>
+  <rect x="722" y="454" width="196" height="56" rx="10" fill="#f8f9fb" stroke="#c9cfd8"/>
+  <text x="738" y="488" class="t">model servers</text>
+  <g stroke="#1d2330" stroke-width="2"><line x1="820" y1="346" x2="820" y2="370" marker-end="url(#a)"/><line x1="820" y1="428" x2="820" y2="452" marker-end="url(#a)"/></g>
+
+  <!-- pool-b site -->
+  <rect x="1090" y="180" width="440" height="560" rx="18" fill="#fdf7ef" stroke="#e08a1e" stroke-width="2"/>
+  <text x="1116" y="216" class="h" fill="#e08a1e">pool-b</text>
+  <rect x="1120" y="240" width="380" height="300" rx="14" fill="#fff" stroke="#c9cfd8" stroke-width="2"/>
+  <text x="1142" y="272" class="d">pool-b serving</text>
+  <rect x="1142" y="290" width="336" height="56" rx="10" fill="#f8f9fb" stroke="#c9cfd8"/>
+  <text x="1158" y="324" class="t">provider gateway</text>
+  <rect x="1142" y="372" width="336" height="56" rx="10" fill="#f8f9fb" stroke="#c9cfd8"/>
+  <text x="1158" y="398" class="t">site EPP</text>
+  <text x="1158" y="418" class="d">picks a pod</text>
+  <rect x="1142" y="454" width="336" height="56" rx="10" fill="#f8f9fb" stroke="#c9cfd8"/>
+  <text x="1158" y="488" class="t">model servers</text>
+  <g stroke="#1d2330" stroke-width="2"><line x1="1310" y1="346" x2="1310" y2="370" marker-end="url(#a)"/><line x1="1310" y1="428" x2="1310" y2="452" marker-end="url(#a)"/></g>
+
+  <!-- Grid dials the chosen site -->
+  <g stroke="#1d2330" stroke-width="2.5" fill="none">
+    <path d="M320,290 L320,228 L690,228 L690,318 L720,318" marker-end="url(#a)"/>
+    <path d="M690,228 L1040,228 L1040,318 L1140,318" marker-end="url(#a)"/>
+  </g>
+  <text x="990" y="218" class="d">mTLS</text>
+
+  <!-- what the operator does -->
+  <rect x="1120" y="562" width="380" height="156" rx="12" fill="#fff" stroke="#e3e6eb"/>
+  <text x="1142" y="594" class="lbl">Grid operators, both sites</text>
+  <text x="1142" y="622" class="d">membership and trust between sites;</text>
+  <text x="1142" y="644" class="d">each site's load, polled and shared;</text>
+  <text x="1142" y="666" class="d">the candidate sites each gateway serves.</text>
+  <text x="1142" y="696" class="d">Unchanged by the EPP.</text>
+
+  <!-- bottom line -->
+  <text x="70" y="800" class="t"><tspan font-weight="650">Two levels:</tspan> the gateway's EPP picks the site, each site's own EPP picks the pod.</text>
+  <text x="70" y="836" class="t"><tspan font-weight="650">Not</tspan> the Inference Extension's multi-cluster pools: no pool export or import; the EPP never sees a remote pod.</text>
+</svg>
+</section>
+
+<section class="slide">
+  <h2>One request</h2>
+  <p class="lead">Every second the gateway pushes a snapshot: one endpoint per site (<code>pool-a/&lt;cluster&gt;</code>), with Grid's load figures.</p>
+  <div class="steps">
+    <div class="step"><b>1 · filter</b>Grid drops sites the request may not use, and full ones.<div class="who g">GRID</div></div>
+    <div class="step e"><b>2 · rank</b><code>POST /v1/classify</code> with the allowed sites in a header.<div class="who e">EPP</div></div>
+    <div class="step"><b>3 · check</b>The answer must name an allowed site, else it is ignored.<div class="who g">GRID</div></div>
+    <div class="step"><b>4 · dial</b>Grid sends the request to that site over mTLS.<div class="who g">GRID</div></div>
+    <div class="step e"><b>5 · learn</b>On 2xx headers, <code>POST /v1/outcomes/{id}</code> feeds the prefix index.<div class="who e">EPP</div></div>
+  </div>
+  <div class="callout"><b>Fallback.</b> No answer within 50 ms, an error, or snapshots failing → Grid's own picker decides. A paused EPP slows nothing beyond that timeout.</div>
+</section>
+
+<section class="slide">
+  <h2>What changed</h2>
+  <p class="lead">Two branches, both local.</p>
+  <div class="cols">
+    <div class="card epp">
+      <h3>llm-d-router <span class="dim" style="font-weight:400;font-size:20px">feat/external-scheduling</span></h3>
+      <ul>
+        <li><b>Snapshot datalayer source:</b> an outside caller pushes endpoints and metrics</li>
+        <li><b>Classify API:</b> rank without proxying; report outcomes</li>
+        <li>Allowed-endpoints screener; site queue and KV-cache scorers</li>
+        <li>Endpoint address and port now optional</li>
+      </ul>
+    </div>
+    <div class="card grid">
+      <h3>grid <span class="dim" style="font-weight:400;font-size:20px">feat/epp-site-routing</span></h3>
+      <ul>
+        <li><code>epp:</code> block on <code>grid_site_route</code>; loopback only</li>
+        <li>Snapshot feed, classify call, outcome report</li>
+        <li>Answers checked against Grid's allowed sites</li>
+        <li>Metric <code>grid_route_epp_calls_total</code>; docs; tests against a stub and the real EPP</li>
+      </ul>
+    </div>
+  </div>
+</section>
+
+<section class="slide">
+  <h2>On two kind clusters</h2>
+  <p class="lead">Two sites, one simulated server each (4 slots, real KV cache, 1 ms prefill per uncached token). Same prompts, caches emptied, 3 rounds each.</p>
+  <table>
+    <tr><th>Load</th><th>Turns that moved site<br>Grid / EPP</th><th>Mean wait for first token<br>Grid / EPP</th><th>Other</th></tr>
+    <tr><td>Moderate <span class="dim">12 conversations</span></td><td>7–15% / <span style="color:var(--ok);font-weight:650">0%</span></td><td>0.25–0.27 s / <span style="color:var(--ok);font-weight:650">0.22 s</span></td><td>p99 0.65–0.83 s / <span style="color:var(--ok);font-weight:650">0.47 s</span></td></tr>
+    <tr><td>Heavy <span class="dim">28 conversations</span></td><td>35–45% / <span style="color:var(--ok);font-weight:650">23–28%</span></td><td>1.93–2.21 s / 1.85–1.97 s</td><td>p50 1.12–1.68 s / <span style="color:var(--ok);font-weight:650">0.65–1.14 s</span>; p99 similar</td></tr>
+  </table>
+  <ul style="margin-top:30px">
+    <li>0 errors in 1,200 requests. EPP unreachable: every request served by Grid's picker.</li>
+    <li>Grid's own picker assumes 10,000 prefill tokens/s; the simulator does 1,000. That undervalues its cache hits, so part of the gap is tuning.</li>
+  </ul>
+</section>
+
+<section class="slide">
+  <h2>Open questions</h2>
+  <ul style="font-size:30px;line-height:1.55">
+    <li><b>Full-site threshold.</b> Grid marks a site full long before the EPP's queue scorer would move anything, so under overload Grid decides, and load swings between sites.</li>
+    <li><b>Chart support.</b> The EPP sidecar and the <code>epp:</code> block are patched in by hand; <code>praxis-gateway</code> has no option for them.</li>
+    <li><b>Fair baseline.</b> Rerun with Grid's prefill rate set to the servers' real one.</li>
+    <li><b>Upstream.</b> Split the llm-d branch into reviewable PRs.</li>
+  </ul>
+  <p class="foot">Live demo: <code>demo/epp-site-routing</code> · both gateways side by side, pause the EPP, empty a site's cache.</p>
+</section>
+
+</div>
+<script>
+  // Fit the 1600×900 stage to the window; arrows, space and clicks move between slides.
+  const slides = [...document.querySelectorAll(".slide")];
+  let at = Math.max(0, Math.min(slides.length - 1, (parseInt(location.hash.slice(1)) || 1) - 1));
+  slides.forEach((s, i) => s.insertAdjacentHTML("beforeend", `<div class="num">${i + 1} / ${slides.length}</div>`));
+  function show() {
+    slides.forEach((s, i) => s.classList.toggle("on", i === at));
+    history.replaceState(null, "", "#" + (at + 1));
+  }
+  function fit() {
+    const k = Math.min(innerWidth / 1600, innerHeight / 900) * 0.96;
+    document.getElementById("stage").style.transform = `scale(${k}) translate(-50%, -50%)`;
+  }
+  function go(d) { at = Math.max(0, Math.min(slides.length - 1, at + d)); show(); }
+  addEventListener("keydown", (e) => {
+    if (["ArrowRight", "PageDown", " "].includes(e.key)) go(1);
+    if (["ArrowLeft", "PageUp"].includes(e.key)) go(-1);
+  });
+  addEventListener("click", (e) => go(e.clientX < innerWidth / 3 ? -1 : 1));
+  addEventListener("resize", fit);
+  fit(); show();
+</script>
+</body>
+</html>
