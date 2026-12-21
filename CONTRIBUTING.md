@@ -27,6 +27,29 @@ their prerequisites in the PR.
 [development guide]: docs/developing/README.md
 [verification matrix]: docs/developing/README.md#verification
 
+## Building
+
+The root Cargo workspace contains the operator, libraries, sidecars, and
+development tools; the Gateway has a separate workspace and lockfile under
+`crates/gateway/`. With the tools from the [development guide] installed,
+build from the repository root:
+
+```console
+make build          # debug build of the root workspace
+make release        # optimized build
+make check          # type-check without producing binaries
+```
+
+Build the Gateway workspace separately when changing it:
+
+```console
+cargo build --manifest-path crates/gateway/Cargo.toml --workspace
+```
+
+Run `make test` for the root test suite. `make all` runs the standard local
+gate set; the [verification matrix] maps each target to its CI coverage and
+lists the checks it does not include.
+
 ## Picking up an issue
 
 Choose a maintainer-triaged issue with a milestone and project assignment at
