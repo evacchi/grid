@@ -1,8 +1,9 @@
 // Copyright 2026 Praxis Proxy Authors
-//! Pure Prometheus text-format parser for inference backend metrics.
+//! Inference backend metric extraction from Prometheus text exposition.
 //!
-//! Parses the Prometheus exposition format (text, version 0.0.4) to extract
-//! signal values for the Grid scoring engine.  No network calls are made here;
+//! Parses the Prometheus exposition format (text, version 0.0.4) with the shared
+//! [`grid_signals::exposition`] tokenizer, then maps the configured metric names
+//! to signal values for the Grid scoring engine.  No network calls are made here;
 //! the caller is responsible for fetching the raw text from a backend's
 //! `/metrics` endpoint and for scrape scheduling.
 //!
@@ -221,28 +222,14 @@ impl PartialMetrics {
 pub fn parse_prometheus_text(text: &str, names: &MetricNames) -> Result<PartialMetrics, String> {
     let mut result = PartialMetrics::default();
     let mut pool_signal_matched = false;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let mut parts = line.split_whitespace();
-        let Some(name_part) = parts.next() else {
-            continue;
-        };
-        let metric_name = strip_labels(name_part);
-        let Some(value) = parts
-            .next()
-            .and_then(|s| s.parse::<f64>().ok())
-            .filter(|v| v.is_finite())
-        else {
-            continue;
-        };
+    for metric in text.lines().filter_map(grid_signals::exposition::parse) {
         if let Some(expected_pool) = &names.pool_name
-            && !has_label_value(name_part, "name", expected_pool)
+            && !has_label(&metric, "name", expected_pool)
         {
             continue;
         }
+        let metric_name = metric.name();
+        let value = metric.value();
         let before = &result;
         let prev = (
             before.queue_depth,
@@ -301,37 +288,14 @@ pub fn parse_prometheus_text(text: &str, names: &MetricNames) -> Result<PartialM
     Ok(result)
 }
 
-/// Strip a Prometheus label selector from a metric name token.
+/// Whether `metric` carries `label_key=expected_value`.
 ///
-/// `"my_metric{foo=\"bar\"}"` -> `"my_metric"`.
-/// Tokens without labels are returned unchanged.
-fn strip_labels(name_with_labels: &str) -> &str {
-    name_with_labels
-        .split_once('{')
-        .map_or(name_with_labels, |(name, _)| name)
-}
-
-/// Check whether a metric name token contains a specific label key-value pair.
-///
-/// `has_label_value("my_metric{name=\"pool-a\",zone=\"us\"}", "name", "pool-a")` -> `true`.
-///
-/// Returns `false` when the token has no labels or the label is absent/mismatched.
-fn has_label_value(name_with_labels: &str, label_key: &str, expected_value: &str) -> bool {
-    let Some((_, labels_with_brace)) = name_with_labels.split_once('{') else {
-        return false;
-    };
-    let labels = labels_with_brace.trim_end_matches('}');
-    for pair in labels.split(',') {
-        let pair = pair.trim();
-        if let Some((key, raw_val)) = pair.split_once('=') {
-            let key = key.trim();
-            let val = raw_val.trim().trim_matches('"');
-            if key == label_key && val == expected_value {
-                return true;
-            }
-        }
-    }
-    false
+/// The shared parser has already validated and unescaped the label section, so
+/// quoted separators and escapes compare exactly as they do for a scrape.
+fn has_label(metric: &grid_signals::exposition::Metric<'_>, label_key: &str, expected_value: &str) -> bool {
+    metric
+        .labels()
+        .any(|(key, value)| key == label_key && value.as_ref() == expected_value)
 }
 
 /// Assign `value` to `target` if `configured` matches `metric_name` and
@@ -351,6 +315,12 @@ fn apply_if_match(target: &mut Option<f64>, configured: Option<&String>, metric_
 #[allow(clippy::unwrap_used, clippy::expect_used, reason = "tests")]
 mod tests {
     use super::*;
+
+    /// Parse a metric token with the shared exposition parser and check a label.
+    fn has_label_value(token: &str, label_key: &str, expected_value: &str) -> bool {
+        let line = format!("{token} 0");
+        grid_signals::exposition::parse(&line).is_some_and(|metric| has_label(&metric, label_key, expected_value))
+    }
 
     fn names_for_all_signals() -> MetricNames {
         MetricNames {
@@ -728,7 +698,7 @@ test_kv_cache{model="llama"} 0.3
     }
 
     // -----------------------------------------------------------------------
-    // has_label_value: label selector
+    // label selection through the shared exposition parser
     // -----------------------------------------------------------------------
 
     #[test]
@@ -744,6 +714,18 @@ test_kv_cache{model="llama"} 0.3
         assert!(
             has_label_value(r#"my_metric{zone="us",name="pool-a",host="h1"}"#, "name", "pool-a"),
             "must match label among multiple"
+        );
+    }
+
+    #[test]
+    fn has_label_value_ignores_separators_inside_quoted_values() {
+        assert!(
+            has_label_value(r#"my_metric{note="a,b",name="pool-a"}"#, "name", "pool-a"),
+            "a quoted comma must not split the label"
+        );
+        assert!(
+            has_label_value(r#"my_metric{note="a\"b",name="pool-a"}"#, "name", "pool-a"),
+            "an escaped quote must not end the value"
         );
     }
 

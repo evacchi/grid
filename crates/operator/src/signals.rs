@@ -107,7 +107,7 @@ pub fn parse(text: &str) -> Vec<Observation> {
 pub fn parse_peer_frame(text: &str) -> (Vec<Observation>, bool) {
     let now = SystemTime::now();
     if text.lines().any(|line| {
-        split_metric_name(line.trim()).is_some_and(|(name, _)| name == grid_signals::revision::METRIC)
+        metric_name_prefix(line.trim()).is_some_and(|name| name == grid_signals::revision::METRIC)
             && grid_signals::exposition::parse(line)
                 .and_then(|metric| grid_signals::revision::parse(&metric))
                 .filter(|revision| grid_signals::revision::valid_epoch(revision.publisher_epoch, now))
@@ -149,7 +149,7 @@ fn revision_fences(text: &str, now: SystemTime) -> Vec<Observation> {
     let mut groups = BTreeMap::new();
     for line in text
         .lines()
-        .filter(|line| split_metric_name(line.trim()).is_some_and(|(name, _)| name == grid_signals::revision::METRIC))
+        .filter(|line| metric_name_prefix(line.trim()).is_some_and(|name| name == grid_signals::revision::METRIC))
     {
         let Some(observation) = parse_sample(line) else {
             continue;
@@ -254,83 +254,38 @@ pub(crate) fn parse_scrape(text: &str) -> Vec<(Observation, bool)> {
         .collect()
 }
 
-/// Parse one sample line: `name{label="v",...} value [timestamp]`.
+/// Parse one sample line: `name[{label="v",...}] value [timestamp]`.
 ///
-/// Hand-written because common parsers match the name with `\w+` (excluding the
-/// colon in every vLLM metric) and delimit labels with `[^}]+` (stopping at a
-/// brace inside a quoted value); both drop the line silently.
+/// The shared [`grid_signals::exposition`] parser owns the syntax, including
+/// unlabeled samples; this only adapts its borrowed metric to the operator's
+/// owned observation.
 fn parse_sample(line: &str) -> Option<Observation> {
-    let line = line.trim();
-    let (metric, rest) = split_metric_name(line)?;
-    let (labels, rest) = if rest.starts_with('{') {
-        parse_labels(rest)?
-    } else {
-        (BTreeMap::new(), rest)
-    };
-    let mut fields = rest.split_whitespace();
-    let value = fields.next()?.parse().ok()?;
-    // A Prometheus line may carry a trailing millisecond timestamp. Keep it (the
-    // peer poller reads it to preserve age), and tolerate a bad one as absent.
-    let timestamp_ms = fields.next().and_then(|field| field.parse::<i64>().ok());
+    let metric = grid_signals::exposition::parse(line)?;
+    let labels: BTreeMap<String, String> = metric
+        .labels()
+        .map(|(name, value)| (name.to_owned(), value.into_owned()))
+        .collect();
     Some(Observation {
-        metric: metric.to_owned(),
+        metric: metric.name().to_owned(),
         labels,
-        value,
-        timestamp_ms,
+        value: metric.value(),
+        timestamp_ms: metric.timestamp_ms(),
         age: Duration::ZERO,
     })
 }
 
-/// Split a leading metric name from the rest of the line.
-fn split_metric_name(line: &str) -> Option<(&str, &str)> {
+/// The valid metric-name prefix of a line, for framing checks.
+///
+/// Framing must recognize a revision metric even when the rest of its sample is
+/// malformed, so this scans only the name instead of requiring the whole line to
+/// parse.
+fn metric_name_prefix(line: &str) -> Option<&str> {
     let end = line
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':'))
         .unwrap_or(line.len());
-    let (name, rest) = line.split_at(end);
+    let (name, _) = line.split_at(end);
     let first = name.chars().next()?;
-    (first.is_ascii_alphabetic() || first == '_' || first == ':').then_some((name, rest))
-}
-
-/// Parse a `{...}` label set, returning it and what follows the closing brace.
-fn parse_labels(rest: &str) -> Option<(BTreeMap<String, String>, &str)> {
-    let mut labels = BTreeMap::new();
-    let mut s = rest.strip_prefix('{')?;
-    loop {
-        s = s.trim_start();
-        if let Some(tail) = s.strip_prefix('}') {
-            return Some((labels, tail));
-        }
-        let (name, tail) = split_label_name(s)?;
-        let tail = tail.trim_start().strip_prefix('=')?.trim_start();
-        let (value, tail) = parse_label_value(tail)?;
-        labels.insert(name.to_owned(), value);
-        s = tail.trim_start();
-        s = s.strip_prefix(',').unwrap_or(s);
-    }
-}
-
-/// Split a leading label name.
-fn split_label_name(s: &str) -> Option<(&str, &str)> {
-    let end = s
-        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-        .unwrap_or(s.len());
-    (end > 0).then(|| s.split_at(end))
-}
-
-/// Parse a quoted label value, honouring the three escapes the format defines.
-fn parse_label_value(s: &str) -> Option<(String, &str)> {
-    let mut rest = s.strip_prefix('"')?.chars();
-    let mut value = String::new();
-    loop {
-        match rest.next()? {
-            '"' => return Some((value, rest.as_str())),
-            '\\' => value.push(match rest.next()? {
-                'n' => '\n',
-                other => other,
-            }),
-            c => value.push(c),
-        }
-    }
+    (first.is_ascii_alphabetic() || first == '_' || first == ':').then_some(name)
 }
 
 /// Attach the labels this site is authoritative for, preserving a provider's
@@ -4554,6 +4509,27 @@ mod tests {
             none.first().expect("line must parse").timestamp_ms,
             None,
             "no timestamp is None"
+        );
+    }
+
+    #[test]
+    fn parse_accepts_unlabeled_samples_and_quoted_label_separators() {
+        let unlabeled = parse("m 2");
+        let first = unlabeled.first().expect("unlabeled sample must parse");
+        assert_eq!(first.metric, "m", "unlabeled metric name");
+        assert!(first.labels.is_empty(), "unlabeled sample has no labels");
+
+        let labeled = parse(r#"m{note="a,b",grid_provider="pool"} 2"#);
+        let first = labeled.first().expect("quoted comma must parse");
+        assert_eq!(
+            first.labels.get("note").map(String::as_str),
+            Some("a,b"),
+            "the shared tokenizer keeps a quoted comma inside one label"
+        );
+        assert_eq!(
+            first.labels.get("grid_provider").map(String::as_str),
+            Some("pool"),
+            "the following label is still read"
         );
     }
 

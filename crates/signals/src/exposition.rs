@@ -1,12 +1,11 @@
 //! Prometheus text exposition tokenizer, shared by producer and consumer.
 //!
 //! The operator produces exposition when it serves signals; the gateway filter
-//! consumes it. Both need the same quote- and escape-aware label scanning, so it
-//! lives in this plane-neutral crate that either plane may depend on. The gateway
-//! filter consumes it here; the operator producer keeps its own copy for now. This
-//! module tokenizes a line into a metric name, a lazily iterated label set, a
-//! finite value, and an optional timestamp. It does not interpret the grid labels;
-//! that is the caller's job.
+//! consumes it, and the operator's own scrape paths parse it too. They all need the
+//! same quote- and escape-aware label scanning, so it lives in this plane-neutral
+//! crate that either plane may depend on. This module tokenizes a line into a
+//! metric name, a lazily iterated label set, a finite value, and an optional
+//! timestamp. It does not interpret the grid labels; that is the caller's job.
 
 use std::borrow::Cow;
 
@@ -68,25 +67,29 @@ impl<'text> Metric<'text> {
     }
 }
 
-/// Parse one `name{labels} value [timestamp]` line.
+/// Parse one `name[{labels}] value [timestamp]` line.
 ///
-/// Returns `None` for a blank line, a comment, a name without a brace, a
-/// malformed label section, a non-finite value, or trailing tokens after the
-/// timestamp. The label section is validated quote- and escape-aware, so a
-/// quoted comma or an escaped quote inside a value can never be read as a label
-/// separator.
+/// An unlabeled sample (`name value [timestamp]`) has an empty label set. Returns
+/// `None` for a blank line, a comment, a malformed metric name or label section,
+/// a non-finite value, or trailing tokens after the timestamp. The label section
+/// is validated quote- and escape-aware, so a quoted comma or an escaped quote
+/// inside a value can never be read as a label separator.
 #[must_use]
 pub fn parse(line: &str) -> Option<Metric<'_>> {
     let line = line.trim();
     if line.is_empty() || line.starts_with('#') {
         return None;
     }
-    let (name, rest) = line.split_once('{')?;
-    let name = name.trim_end();
-    if name.is_empty() {
+    let (name, labels, tail) = if let Some((name, after_brace)) = line.split_once('{') {
+        let (labels, tail) = scan_labels(after_brace)?;
+        (name.trim_end(), labels, tail)
+    } else {
+        let (name, tail) = split_name(line)?;
+        (name, "", tail)
+    };
+    if !valid_metric_name(name) {
         return None;
     }
-    let (labels, tail) = scan_labels(rest)?;
     let mut fields = tail.split_whitespace();
     let value_text = fields.next()?;
     let value = value_text.parse::<f64>().ok()?;
@@ -109,6 +112,25 @@ pub fn parse(line: &str) -> Option<Metric<'_>> {
         timestamp_ms,
         labels,
     })
+}
+
+/// Split a bare sample line into its metric name and the rest after the name.
+///
+/// The line has already been trimmed, so the name runs to the first whitespace.
+fn split_name(line: &str) -> Option<(&str, &str)> {
+    let end = line.find(char::is_whitespace).unwrap_or(line.len());
+    let (name, tail) = line.split_at(end);
+    (!name.is_empty()).then_some((name, tail))
+}
+
+/// Whether `name` follows the Prometheus metric-name grammar:
+/// `[a-zA-Z_:][a-zA-Z0-9_:]*`.
+fn valid_metric_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_' || first == ':')
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == ':')
 }
 
 /// Validate the label section beginning just after the opening brace and return
@@ -248,8 +270,33 @@ mod tests {
     }
 
     #[test]
-    fn a_line_without_a_brace_does_not_parse() {
-        assert!(parse("queue 3 1000").is_none(), "no label section, no target labels");
+    fn an_unlabeled_sample_parses_with_no_labels() {
+        let metric = parse("queue 3 1000").expect("unlabeled sample parses");
+        assert_eq!(metric.name(), "queue", "name is the token before the value");
+        assert_eq!(metric.value(), 3.0, "value as reported");
+        assert_eq!(metric.timestamp_ms(), Some(1000), "timestamp as reported");
+        assert_eq!(metric.labels().count(), 0, "no label section means no labels");
+    }
+
+    #[test]
+    fn an_unlabeled_sample_without_a_timestamp_parses() {
+        let metric = parse("queue\t3.5").expect("tab-separated unlabeled sample parses");
+        assert_eq!(metric.name(), "queue", "name stops at the tab");
+        assert_eq!(metric.value(), 3.5, "value as reported");
+        assert_eq!(metric.timestamp_ms(), None, "no timestamp present");
+    }
+
+    #[test]
+    fn malformed_metric_names_do_not_parse() {
+        assert!(parse("9queue 3").is_none(), "name may not start with a digit");
+        assert!(
+            parse("queue.depth 3").is_none(),
+            "name may not contain punctuation outside the grammar"
+        );
+        assert!(
+            parse("queue.depth{a=\"b\"} 3").is_none(),
+            "a braced name is validated too"
+        );
     }
 
     #[test]
