@@ -75,8 +75,12 @@ mod check;
 mod expand;
 /// Guard expressions.
 mod guard;
+/// `#[derive(Reason)]`.
+mod reason;
 /// Syntax tree and parser.
 mod spec;
+/// `#[step]`.
+mod step;
 
 use proc_macro::TokenStream;
 
@@ -86,5 +90,31 @@ pub fn machine(input: TokenStream) -> TokenStream {
     let spec = syn::parse_macro_input!(input as spec::Spec);
     check::check(spec)
         .map_or_else(|error| error.to_compile_error(), |machine| expand::expand(&machine))
+        .into()
+}
+
+/// Check a transition function written as plain matches; see [`step`](mod@step).
+#[proc_macro_attribute]
+pub fn step(attr: TokenStream, item: TokenStream) -> TokenStream {
+    if !attr.is_empty() {
+        return syn::Error::new(proc_macro2::Span::call_site(), "`#[step]` takes no arguments")
+            .to_compile_error()
+            .into();
+    }
+
+    let function = syn::parse_macro_input!(item as syn::ItemFn);
+    step::expand(&function)
+        .unwrap_or_else(|error| error.to_compile_error())
+        .into()
+}
+
+/// A status code and message per variant of a fieldless enum.
+///
+/// Each variant carries `#[reason(message = "..")]`; `code = ".."` defaults to the variant name.
+#[proc_macro_derive(Reason, attributes(reason))]
+pub fn derive_reason(input: TokenStream) -> TokenStream {
+    let input = syn::parse_macro_input!(input as syn::DeriveInput);
+    reason::expand(&input)
+        .unwrap_or_else(|error| error.to_compile_error())
         .into()
 }
