@@ -207,21 +207,33 @@ mod tests {
     }
 
     #[test]
-    fn the_table_matches_its_snapshot() {
-        let rendered = render();
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/src/controller/grid_site/lifecycle.snapshot.md"
-        );
+    fn the_docs_show_the_table() {
+        let docs = std::fs::read_to_string(DOCS).unwrap_or_default();
+        let (before, rest) = docs.split_once(BEGIN).unwrap_or_default();
+        let (generated, after) = rest.split_once(END).unwrap_or_default();
+        let rendered = format!("\n{}", render());
         if std::env::var_os("MACHINE_SNAPSHOT").is_some() {
-            std::fs::write(path, &rendered).unwrap_or_else(|_| std::process::abort());
+            let updated = format!("{before}{BEGIN}{rendered}{END}{after}");
+            std::fs::write(DOCS, updated).unwrap_or_else(|_| std::process::abort());
+            return;
         }
 
-        let committed = std::fs::read_to_string(path).unwrap_or_default();
         assert_eq!(
-            rendered, committed,
-            "rerun with MACHINE_SNAPSHOT=1 to accept the new table"
+            generated, rendered,
+            "rerun with MACHINE_SNAPSHOT=1 to regenerate {DOCS}"
         );
+    }
+
+    #[test]
+    fn every_reason_is_documented() {
+        let docs = std::fs::read_to_string(DOCS).unwrap_or_default();
+        for row in TABLE {
+            assert!(
+                docs.contains(&format!("| `{}` |", row.reason)),
+                "{} has no row in {DOCS}",
+                row.reason
+            );
+        }
     }
 
     #[test]
@@ -248,6 +260,15 @@ mod tests {
     // -----------------------------------------------------------------------
     // Test Utilities
     // -----------------------------------------------------------------------
+
+    /// The reference page that shows the lifecycle.
+    const DOCS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/reference/crds.md");
+
+    /// Opens the generated section of [`DOCS`].
+    const BEGIN: &str = "<!-- BEGIN generated: grid_site lifecycle -->";
+
+    /// Closes the generated section of [`DOCS`].
+    const END: &str = "<!-- END generated: grid_site lifecycle -->";
 
     /// `TABLE` as a Markdown table, then `MERMAID`.
     fn render() -> String {
