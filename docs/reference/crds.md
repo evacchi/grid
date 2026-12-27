@@ -895,37 +895,34 @@ A discovered SWIM peer is not automatically authorized for routing.
   cannot connect. Identity or trust failures demote Active to Connecting, distinguishing a
   reachable but unverified endpoint from an unreachable endpoint.
 
-**GridSite transition rules**, generated from the lifecycle spec in
-`crates/operator/src/controller/grid_site/lifecycle.rs`. Within one state and event,
-the first matching row applies. `reconcile` is a reconcile without a probe; the other
-events are probe outcomes, where `Trusted`, `Unreached` and `Untrusted` group the
-outcomes listed below them. The conditions read:
+**GridSite transition rules**, generated from the lifecycle rules in
+`crates/operator/src/controller/grid_site/phase.rs`. Within one state, the first
+matching row applies. `Reconcile` is a reconcile without a probe; other events are probe
+outcomes. The conditions read:
 
-- `declared`: a declared site under Local membership.
-- `has_gateway`: `spec.gatewayEndpoint.address` is set.
-- `has_signals`: the site has a dialable signals endpoint.
-- `gossip_refused`: a discovered site whose gossiped address the operator refuses to dial.
-- `edited`: the spec changed since the status was last written.
+- `declaration: Declared`: a declared site under Local membership.
+- `gateway: Known` or `Unknown`: whether `spec.gatewayEndpoint.address` is set.
+- `signals: Dialable`: the site has a dialable signals endpoint.
+- `gossip: Refused`: a discovered site whose gossiped address the operator refuses to dial.
+- `edit: Edited`: the spec changed since the status was last written.
 
 <!-- BEGIN generated: grid_site lifecycle -->
 | From | On | When | To | Reason | Message |
 |---|---|---|---|---|---|
-| Pending | `reconcile` | declared and has_gateway and has_signals | Connecting | `EndpointsDeclared` | gateway and signals endpoints declared; awaiting control-plane trust verification |
-| Pending | `reconcile` | declared and not has_gateway | Pending | `GatewayAddressMissing` | no gateway endpoint declared; set spec.gatewayEndpoint.address |
-| Pending | `reconcile` | declared | Pending | `SignalsAddressMissing` | no dialable signals endpoint; set spec.signalsEndpoint or a dialable spec.gatewayEndpoint.address |
-| Pending | `reconcile` | otherwise | Pending | `AwaitingDiscovery` | site record created; waiting for SWIM discovery to advance to Discovered |
-| Discovered | `reconcile` | gossip_refused | Discovered | `GossipedAddressRefused` | gossiped address is not a dialable literal IP:port; set spec.gatewayEndpoint.address |
-| Discovered | `reconcile` | has_gateway | Connecting | `GatewayAddressKnown` | gateway address present; awaiting control-plane trust verification |
-| Discovered | `reconcile` | otherwise | Discovered | `GatewayAddressMissing` | gateway address not yet available; cannot advance to Connecting |
-| Connecting, Active, Unreachable | `Trusted` | gossip_refused | Discovered | `GossipedAddressRefused` | gossiped address is not a dialable literal IP:port; set spec.gatewayEndpoint.address |
+| Pending | `Reconcile` | declaration: Declared, gateway: Known, signals: Dialable | Connecting | `EndpointsDeclared` | gateway and signals endpoints declared; awaiting control-plane trust verification |
+| Pending | `Reconcile` | declaration: Declared, gateway: Unknown | Pending | `GatewayAddressMissing` | no gateway endpoint declared; set spec.gatewayEndpoint.address |
+| Pending | `Reconcile` | declaration: Declared | Pending | `SignalsAddressMissing` | no dialable signals endpoint; set spec.signalsEndpoint or a dialable spec.gatewayEndpoint.address |
+| Pending | `Reconcile` | otherwise | Pending | `AwaitingDiscovery` | site record created; waiting for SWIM discovery to advance to Discovered |
+| Discovered | `Reconcile` | gossip: Refused | Discovered | `GossipedAddressRefused` | gossiped address is not a dialable literal IP:port; set spec.gatewayEndpoint.address |
+| Discovered | `Reconcile` | gateway: Known | Connecting | `GatewayAddressKnown` | gateway address present; awaiting control-plane trust verification |
+| Discovered | `Reconcile` | otherwise | Discovered | `GatewayAddressMissing` | gateway address not yet available; cannot advance to Connecting |
+| Connecting, Active, Unreachable | `Probe` | gossip: Refused | Discovered | `GossipedAddressRefused` | gossiped address is not a dialable literal IP:port; set spec.gatewayEndpoint.address |
 | Connecting, Active, Unreachable | `Verified` | otherwise | Active | `TlsVerified` | TLS handshake verified: chain, identity, and pin valid |
 | Connecting, Active, Unreachable | `AdvertisedCertificateMismatch` | otherwise | Active | `AdvertisedCertMismatch` | SWIM-advertised certificate does not match any configured pin; live leaf verified |
-| Connecting, Active, Unreachable | `Unreached` | gossip_refused | Discovered | `GossipedAddressRefused` | gossiped address is not a dialable literal IP:port; set spec.gatewayEndpoint.address |
 | Connecting | `AddressMissing` | otherwise | Connecting | `GatewayAddressMissing` | no gateway address configured |
 | Connecting | `ConnectTimeout` | otherwise | Connecting | `ConnectTimeout` | TCP connect timed out |
 | Connecting | `ConnectionFailed` | otherwise | Connecting | `ConnectionFailed` | TCP connection failed |
 | Connecting | `PlaintextUnreachable` | otherwise | Connecting | `PlaintextUnreachable` | TCP probe failed |
-| Connecting, Active, Unreachable | `Untrusted` | gossip_refused | Discovered | `GossipedAddressRefused` | gossiped address is not a dialable literal IP:port; set spec.gatewayEndpoint.address |
 | Connecting, Active, Unreachable | `PlaintextReachable` | otherwise | Connecting | `IdentityVerificationRequired` | TCP endpoint is reachable but did not provide identity-verified TLS |
 | Connecting, Active, Unreachable | `HandshakeTimeout` | otherwise | Connecting | `HandshakeTimeout` | TLS handshake timed out |
 | Connecting, Active, Unreachable | `TrustMaterialMissing` | otherwise | Connecting | `TrustMaterialMissing` | required trust material not available |
@@ -936,43 +933,36 @@ outcomes listed below them. The conditions read:
 | Connecting, Active, Unreachable | `CertificateExpired` | otherwise | Connecting | `CertificateExpired` | server certificate has expired |
 | Connecting, Active, Unreachable | `CertificateNotYetValid` | otherwise | Connecting | `CertificateNotYetValid` | server certificate is not yet valid |
 | Connecting, Active, Unreachable | `PinMismatch` | otherwise | Connecting | `PinMismatch` | server cert fingerprint does not match any configured pin |
-| Active, Unreachable | `Unreached` | edited | Connecting | `SpecUnverified` | gateway endpoint changed and no probe has verified it |
+| Active, Unreachable | `AddressMissing or ConnectTimeout or ConnectionFailed or PlaintextUnreachable` | edit: Edited | Connecting | `SpecUnverified` | gateway endpoint changed and no probe has verified it |
 | Active, Unreachable | `AddressMissing` | otherwise | Unreachable | `GatewayAddressMissing` | no gateway address configured |
 | Active, Unreachable | `ConnectTimeout` | otherwise | Unreachable | `ConnectTimeout` | TCP connect timed out |
 | Active, Unreachable | `ConnectionFailed` | otherwise | Unreachable | `ConnectionFailed` | TCP connection failed |
 | Active, Unreachable | `PlaintextUnreachable` | otherwise | Unreachable | `PlaintextUnreachable` | TCP probe failed |
-| Left | `reconcile` | otherwise | Left | `Left` | site has left the grid |
+| Left | `Reconcile` | otherwise | Left | `Left` | site has left the grid |
 
 ```mermaid
 stateDiagram-v2
-    Pending --> Connecting: reconcile when declared and has_gateway and has_signals
-    Pending --> Pending: reconcile when declared and not has_gateway
-    Pending --> Pending: reconcile when declared
-    Pending --> Pending: reconcile
-    Discovered --> Discovered: reconcile when gossip_refused
-    Discovered --> Connecting: reconcile when has_gateway
-    Discovered --> Discovered: reconcile
-    Connecting --> Discovered: Trusted when gossip_refused
-    Connecting --> Active: Trusted
-    Connecting --> Discovered: Unreached when gossip_refused
-    Connecting --> Connecting: Unreached
-    Connecting --> Discovered: Untrusted when gossip_refused
-    Connecting --> Connecting: Untrusted
-    Active --> Discovered: Trusted when gossip_refused
-    Active --> Active: Trusted
-    Active --> Discovered: Unreached when gossip_refused
-    Active --> Connecting: Unreached when edited
-    Active --> Unreachable: Unreached
-    Active --> Discovered: Untrusted when gossip_refused
-    Active --> Connecting: Untrusted
-    Unreachable --> Discovered: Trusted when gossip_refused
-    Unreachable --> Active: Trusted
-    Unreachable --> Discovered: Unreached when gossip_refused
-    Unreachable --> Connecting: Unreached when edited
-    Unreachable --> Unreachable: Unreached
-    Unreachable --> Discovered: Untrusted when gossip_refused
-    Unreachable --> Connecting: Untrusted
-    Left --> Left: reconcile
+    Pending --> Connecting: Reconcile when declaration: Declared, gateway: Known, signals: Dialable
+    Pending --> Pending: Reconcile when declaration: Declared, gateway: Unknown
+    Pending --> Pending: Reconcile when declaration: Declared
+    Pending --> Pending: Reconcile
+    Discovered --> Discovered: Reconcile when gossip: Refused
+    Discovered --> Connecting: Reconcile when gateway: Known
+    Discovered --> Discovered: Reconcile
+    Connecting --> Discovered: Probe when gossip: Refused
+    Connecting --> Active: Verified or AdvertisedCertificateMismatch
+    Connecting --> Connecting: AddressMissing or ConnectTimeout or ConnectionFailed or PlaintextUnreachable or PlaintextReachable or HandshakeTimeout or TrustMaterialMissing or TrustMaterialInvalid or TlsProtocolError or UntrustedIssuer or IdentityMismatch or CertificateExpired or CertificateNotYetValid or PinMismatch
+    Active --> Discovered: Probe when gossip: Refused
+    Unreachable --> Discovered: Probe when gossip: Refused
+    Active --> Active: Verified or AdvertisedCertificateMismatch
+    Unreachable --> Active: Verified or AdvertisedCertificateMismatch
+    Active --> Connecting: AddressMissing or ConnectTimeout or ConnectionFailed or PlaintextUnreachable when edit: Edited
+    Unreachable --> Connecting: AddressMissing or ConnectTimeout or ConnectionFailed or PlaintextUnreachable when edit: Edited
+    Active --> Unreachable: AddressMissing or ConnectTimeout or ConnectionFailed or PlaintextUnreachable
+    Unreachable --> Unreachable: AddressMissing or ConnectTimeout or ConnectionFailed or PlaintextUnreachable
+    Active --> Connecting: PlaintextReachable or HandshakeTimeout or TrustMaterialMissing or TrustMaterialInvalid or TlsProtocolError or UntrustedIssuer or IdentityMismatch or CertificateExpired or CertificateNotYetValid or PinMismatch
+    Unreachable --> Connecting: PlaintextReachable or HandshakeTimeout or TrustMaterialMissing or TrustMaterialInvalid or TlsProtocolError or UntrustedIssuer or IdentityMismatch or CertificateExpired or CertificateNotYetValid or PinMismatch
+    Left --> Left: Reconcile
 ```
 <!-- END generated: grid_site lifecycle -->
 

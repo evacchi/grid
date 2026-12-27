@@ -39,13 +39,7 @@ use crate::{
     rollup,
 };
 
-/// The lifecycle as a [`machine::machine!`] spec.
-mod lifecycle;
-/// The lifecycle as a [`machine::step`] function; callers move to it from [`lifecycle`].
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "callers switch to the step in the next change")
-)]
+/// The lifecycle as a [`machine::step`] function.
 mod phase;
 
 // ---------------------------------------------------------------------------
@@ -140,7 +134,7 @@ pub async fn reconcile(site: Arc<GridSite>, ctx: Arc<SiteContext>) -> Result<Act
         ctx.membership,
         gateway_source,
     ) else {
-        // Unreachable: every phase accepts the event `lifecycle::event` picks for it.
+        // Unreachable: every phase accepts the event `phase::event` picks for it.
         return Ok(Action::requeue(REQUEUE_INTERVAL));
     };
     Box::pin(update_status(
@@ -189,7 +183,10 @@ fn network_fetch_error(network_name: &str, error: kube::Error) -> OperatorError 
 
 /// Whether the current phase requires a gateway probe.
 fn needs_probe(phase: &GridSitePhase) -> bool {
-    lifecycle::accepts(phase).contains(&lifecycle::EventKind::Probe)
+    matches!(
+        phase,
+        GridSitePhase::Connecting | GridSitePhase::Active | GridSitePhase::Unreachable
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -251,8 +248,8 @@ fn site_phase_for_gateway(
     membership: crate::cli::Membership,
     gateway_source: GatewayAddressSource,
 ) -> Option<(GridSitePhase, String, String)> {
-    let event = lifecycle::event(current, outcome);
-    let transition = lifecycle::step(current, event, lifecycle::facts(site, membership))?;
+    let event = phase::event(current, outcome);
+    let transition = phase::step(current, event, phase::facts(site, membership))?;
     if gateway_source == GatewayAddressSource::Undeclared && transition.state != GridSitePhase::Left {
         return Some((
             transition.state,
@@ -263,8 +260,8 @@ fn site_phase_for_gateway(
     }
     Some((
         transition.state,
-        transition.reason.as_str().to_owned(),
-        transition.message.to_owned(),
+        transition.reason.code().to_owned(),
+        transition.reason.message().to_owned(),
     ))
 }
 

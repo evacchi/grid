@@ -264,10 +264,13 @@ impl Walker<'_> {
         };
 
         let to = last_segment(&target.path);
-        self.edge(context, &to);
+        let from = states(context);
+        for state in &from {
+            self.edge(state, context, &to);
+        }
         for (on, reason) in reasons(context, written)? {
             self.push(Row {
-                from: vec![text(context.first())],
+                from: from.clone(),
                 on,
                 when: context
                     .get(2)
@@ -299,15 +302,15 @@ impl Walker<'_> {
         }
     }
 
-    /// Add the Mermaid edge for an arm.
-    fn edge(&mut self, context: &Context, to: &str) {
+    /// Add the Mermaid edge for an arm from `state`.
+    fn edge(&mut self, state: &str, context: &Context, to: &str) {
         let on = text(context.get(1));
         let when = context
             .get(2)
             .and_then(Option::as_ref)
             .and_then(pattern_text)
             .map_or_else(String::new, |when| format!(" when {when}"));
-        let line = format!("    {} --> {to}: {on}{when}", text(context.first()));
+        let line = format!("    {state} --> {to}: {on}{when}");
         if !self.edges.contains(&line) {
             self.edges.push(line);
         }
@@ -426,6 +429,18 @@ fn alternatives(pat: &Pat) -> Vec<Pat> {
     }
 }
 
+/// The source states of an arm, one per alternative of the state pattern.
+fn states(context: &Context) -> Vec<String> {
+    let Some(pat) = context.first().and_then(Option::as_ref) else {
+        return vec![ANY.to_owned()];
+    };
+
+    alternatives(pat)
+        .iter()
+        .map(|alternative| pattern_text(alternative).unwrap_or_else(|| ANY.to_owned()))
+        .collect()
+}
+
 /// Row text for a role's pattern; [`ANY`] when unconstrained.
 fn text(slot: Option<&Option<Pat>>) -> String {
     slot.and_then(Option::as_ref)
@@ -450,7 +465,7 @@ fn pattern_text(pat: &Pat) -> Option<String> {
         Pat::Reference(reference) => pattern_text(&reference.pat),
         Pat::Or(or) => {
             let cases: Option<Vec<String>> = or.cases.iter().map(pattern_text).collect();
-            cases.map(|cases| cases.join(" | "))
+            cases.map(|cases| cases.join(" or "))
         },
         Pat::TupleStruct(tuple) => {
             let inner: Vec<String> = tuple.elems.iter().filter_map(pattern_text).collect();

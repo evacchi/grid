@@ -6,8 +6,8 @@
 //!      +--reconcile (declared, both endpoints)------------+  +--probe--  Unreachable
 //! ```
 //!
-//! `*` the `GridNetwork` controller writes `Discovered`. [`step`] holds every rule;
-//! [`facts`] computes what the rules read from a site.
+//! `*` the `GridNetwork` controller writes `Discovered`. `step` holds every rule;
+//! `facts` computes what the rules read from a site.
 
 use machine::{Reason, step};
 
@@ -415,45 +415,81 @@ pub(super) fn event<'outcome>(
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::fmt::Write as _;
 
-    use super::{event, facts, step};
+    use super::{MERMAID, event, step, table};
     use crate::{
-        cli::Membership,
-        controller::{grid_network, grid_site::lifecycle},
-        crd::grid_site::{
-            EgressConfig, EgressTls, GridSite, GridSitePhase, GridSiteSignalsEndpoint, GridSiteSpec, GridSiteStatus,
-        },
-        resources::gateway_probe::GatewayProbeOutcome,
+        controller::grid_site::needs_probe,
+        crd::grid_site::GridSitePhase,
+        resources::gateway_probe::{GatewayProbeOutcome, MAX_STATUS_MESSAGE_LEN},
     };
 
     #[test]
-    fn the_step_equals_the_lifecycle_spec_over_every_input() {
-        let mut realized = BTreeSet::new();
-        for site in sites() {
-            for membership in [Membership::Local, Membership::Swim] {
-                let new_facts = facts(&site, membership);
-                let old_facts = lifecycle::facts(&site, membership);
-                realized.insert(format!("{new_facts:?}"));
-                for phase in PHASES {
-                    for outcome in outcomes() {
-                        let old = lifecycle::step(&phase, lifecycle::event(&phase, outcome.as_ref()), old_facts)
-                            .map(|transition| (transition.state, transition.reason.as_str(), transition.message));
-                        let new = step(&phase, event(&phase, outcome.as_ref()), new_facts).map(|transition| {
-                            (transition.state, transition.reason.code(), transition.reason.message())
-                        });
+    fn a_phase_needs_a_probe_exactly_when_the_step_takes_one() {
+        let facts = super::Facts {
+            declaration: super::Declaration::Undeclared,
+            gateway: super::Gateway::Unknown,
+            signals: super::Signals::Undialable,
+            gossip: super::Gossip::Accepted,
+            edit: super::Edit::Unedited,
+        };
+        for phase in PHASES {
+            let probe = step(&phase, super::Event::Probe(&GatewayProbeOutcome::Verified), facts);
+            let reconcile = step(&phase, super::Event::Reconcile, facts);
 
-                        assert_eq!(new, old, "{phase:?} {outcome:?} {membership:?} {site:?}");
-                    }
-                }
-            }
+            assert_eq!(probe.is_some(), needs_probe(&phase), "{phase:?} takes a probe");
+            assert_eq!(reconcile.is_some(), !needs_probe(&phase), "{phase:?} takes a reconcile");
+            assert!(step(&phase, event(&phase, None), facts).is_some(), "{phase:?}");
+        }
+    }
+
+    #[test]
+    fn the_docs_show_the_table() {
+        let docs = std::fs::read_to_string(DOCS).unwrap_or_default();
+        let (before, rest) = docs.split_once(BEGIN).unwrap_or_default();
+        let (generated, after) = rest.split_once(END).unwrap_or_default();
+        let rendered = format!("\n{}", render());
+        if std::env::var_os("MACHINE_SNAPSHOT").is_some() {
+            let updated = format!("{before}{BEGIN}{rendered}{END}{after}");
+            std::fs::write(DOCS, updated).unwrap_or_else(|_| std::process::abort());
+            return;
         }
 
         assert_eq!(
-            realized.len(),
-            20,
-            "every combination a site can hold: a refused gossip implies a known gateway, undeclared"
+            generated, rendered,
+            "rerun with MACHINE_SNAPSHOT=1 to regenerate {DOCS}"
         );
+    }
+
+    #[test]
+    fn every_reason_is_documented() {
+        let docs = std::fs::read_to_string(DOCS).unwrap_or_default();
+        for row in table() {
+            let code = row.reason.code();
+            assert!(docs.contains(&format!("| `{code}` |")), "{code} has no row in {DOCS}");
+        }
+    }
+
+    #[test]
+    fn messages_are_bounded_and_carry_no_secret_markers() {
+        let forbidden = [
+            "BEGIN CERTIFICATE",
+            "END CERTIFICATE",
+            "PRIVATE KEY",
+            "Bearer ",
+            "-----",
+        ];
+        for row in table() {
+            let message = row.reason.message();
+            assert!(
+                message.chars().count() <= MAX_STATUS_MESSAGE_LEN,
+                "{:?} exceeds {MAX_STATUS_MESSAGE_LEN} chars",
+                row.reason
+            );
+            for pattern in forbidden {
+                assert!(!message.contains(pattern), "{:?} contains {pattern:?}", row.reason);
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -470,94 +506,34 @@ mod tests {
         GridSitePhase::Left,
     ];
 
-    /// Every probe outcome, and none.
-    fn outcomes() -> Vec<Option<GatewayProbeOutcome>> {
-        use GatewayProbeOutcome as Outcome;
+    /// The reference page that shows the lifecycle.
+    const DOCS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/reference/crds.md");
 
-        let mut all: Vec<Option<Outcome>> = [
-            Outcome::Verified,
-            Outcome::AddressMissing,
-            Outcome::ConnectTimeout,
-            Outcome::HandshakeTimeout,
-            Outcome::ConnectionFailed,
-            Outcome::TrustMaterialMissing,
-            Outcome::TrustMaterialInvalid,
-            Outcome::TlsProtocolError,
-            Outcome::UntrustedIssuer,
-            Outcome::IdentityMismatch,
-            Outcome::CertificateExpired,
-            Outcome::CertificateNotYetValid,
-            Outcome::PinMismatch,
-            Outcome::AdvertisedCertificateMismatch,
-            Outcome::PlaintextReachable,
-            Outcome::PlaintextUnreachable,
-        ]
-        .into_iter()
-        .map(Some)
-        .collect();
-        all.push(None);
-        all
-    }
+    /// Opens the generated section of [`DOCS`].
+    const BEGIN: &str = "<!-- BEGIN generated: grid_site lifecycle -->";
 
-    /// Sites spanning every fact: declared or discovered, gateway address, signals endpoint, edited.
-    fn sites() -> Vec<GridSite> {
-        let gateways = [
-            None,
-            Some(""),
-            Some("203.0.113.7:8443"),
-            Some("peer.example.com:443"),
-            Some("127.0.0.1:443"),
-        ];
-        let signals = [None, Some("203.0.113.9:9091")];
+    /// Closes the generated section of [`DOCS`].
+    const END: &str = "<!-- END generated: grid_site lifecycle -->";
 
-        let mut all = Vec::new();
-        for discovered in [false, true] {
-            for gateway in gateways {
-                for signal in signals {
-                    for generation in [1, 2] {
-                        all.push(site(discovered, gateway, signal, generation));
-                    }
-                }
-            }
+    /// The rule table as Markdown, then the Mermaid diagram.
+    fn render() -> String {
+        let mut text = String::from("| From | On | When | To | Reason | Message |\n|---|---|---|---|---|---|\n");
+        for row in table() {
+            writeln!(
+                text,
+                "| {} | `{}` | {} | {} | `{}` | {} |",
+                row.from.join(", "),
+                row.on,
+                row.when,
+                row.to,
+                row.reason.code(),
+                row.reason.message()
+            )
+            .unwrap_or_else(|_| std::process::abort());
         }
-        all
-    }
-
-    /// One site; `generation` other than 1 marks the spec edited since the status.
-    fn site(discovered: bool, gateway: Option<&str>, signals: Option<&str>, generation: i64) -> GridSite {
-        let mut site = GridSite::new(
-            "test-site",
-            GridSiteSpec {
-                grid_network_ref: "test-net".to_owned(),
-                gateway_endpoint: gateway.map(|address| EgressConfig {
-                    address: address.to_owned(),
-                    tls: EgressTls::default(),
-                }),
-                region: None,
-                sovereignty_zone: None,
-                zone: None,
-                trust: None,
-                signals_endpoint: signals.map(|address| GridSiteSignalsEndpoint {
-                    address: Some(address.to_owned()),
-                    server_name: None,
-                }),
-            },
-        );
-        site.metadata.generation = Some(generation);
-        site.status = Some(GridSiteStatus {
-            observed_generation: 1,
-            ..Default::default()
-        });
-        if discovered {
-            site.metadata.annotations = Some(BTreeMap::from([(
-                grid_network::ANNOTATION_SITE_ID.to_owned(),
-                "test-site".to_owned(),
-            )]));
-            site.metadata.labels = Some(BTreeMap::from([(
-                grid_network::LABEL_AUTO_DISCOVERED.to_owned(),
-                "true".to_owned(),
-            )]));
-        }
-        site
+        text.push_str("\n```mermaid\n");
+        text.push_str(MERMAID);
+        text.push_str("```\n");
+        text
     }
 }

@@ -1,99 +1,119 @@
-//! `machine!`: a state machine spec, checked at compile time, expanded to a pure step.
+//! `#[step]`: a state machine written as plain Rust matches, checked and tabulated.
 //!
-//! A spec names an existing state enum, the boolean facts the caller computes, and
-//! the events. Each state block says, per event, which state comes next:
+//! A step takes the state, the event and, optionally, the facts the caller
+//! computed first. Its body is one `match`; each arm moves to a state, rejects
+//! the event, or matches another parameter:
 //!
 //! ```text
-//! state Pending:                          one block per state
-//!     on reconcile:                       one cell of the state x event grid
-//!         when declared and has_gateway   tried top to bottom
-//!             => Connecting reason EndpointsDeclared: "..."
-//!         otherwise                       closes the block
-//!             => Pending reason AwaitingDiscovery: "..."
+//! match state {                                          one block per state
+//!     Closed => match (event, facts) {                   first match wins
+//!         (Push, Facts { lock: Locked, .. }) => to(Closed, Reason::Locked),
+//!         (Push, _) => to(Open, Reason::Opened),
+//!     },
+//!     Open => reject(),
+//! }
 //! ```
 //!
-//! The checker enumerates every combination of the facts a block reads: one no
-//! rule covers, or a rule none reaches, is a compile error at that block or rule.
-//! A state handles each event kind in full or not at all.
+//! Facts are enums, so rustc checks every combination is covered, and the
+//! macro denies `unreachable_patterns`, so a shadowed arm does not compile.
+//! The macro refuses guards, which hide coverage, and any call but `to`,
+//! `reject` and `binding.reason()`, which keeps the step pure.
 //!
-//! Invoke the macro in a module of its own. It generates, each `pub(super)`:
+//! It generates beside the function, with the function's visibility:
 //!
-//! - `Fact` and `Facts`: the facts, built with `Facts::new(|fact| ..)`.
-//! - `Event` and `EventKind`: one variant per event kind.
-//! - `Reason`: every reason code, with `as_str`.
-//! - `Transition`: next state, reason and message.
-//! - `step(state, event, facts)`: the transition, `None` when the kind is not accepted.
-//! - `accepts(state)`: the kinds `state` accepts.
-//! - Under `cfg(test)`: `TABLE`, every rule, and `MERMAID`, a state diagram.
+//! - `Transition<State, Reason>`, and `to` and `reject` to build one.
+//! - Under `cfg(test)`: `table()`, every rule, and `MERMAID`, a state diagram.
+//!
+//! `#[derive(Reason)]` gives each reason a status code and message; several
+//! variants may share a code.
 //!
 //! ```
 //! mod door {
-//!     #[derive(Clone, Debug, PartialEq)]
+//!     use machine::{Reason, step};
+//!
+//!     #[derive(Clone, Copy, Debug, PartialEq)]
 //!     pub enum Door {
 //!         Open,
 //!         Closed,
 //!     }
 //!
-//!     #[derive(Debug)]
+//!     #[derive(Clone, Copy, Debug)]
 //!     pub enum Push {
 //!         Hard,
 //!         Soft,
 //!     }
 //!
-//!     machine::machine! {
-//!         state enum Door;
-//!         facts { locked; }
-//!         events { tick; push: Push; }
+//!     #[derive(Clone, Copy, Debug)]
+//!     pub enum Lock {
+//!         Locked,
+//!         Unlocked,
+//!     }
 //!
-//!         event Hard reason Shoved: "pushed hard";
-//!         event Soft reason Nudged: "pushed gently";
+//!     #[derive(Clone, Copy, Debug)]
+//!     pub struct Facts {
+//!         pub lock: Lock,
+//!     }
 //!
-//!         state Open:
-//!             on tick:
-//!                 otherwise => Closed reason SwungShut: "closed by itself"
+//!     #[derive(Clone, Copy, Debug, PartialEq, Reason)]
+//!     pub enum Reason {
+//!         #[reason(message = "the door is locked")]
+//!         Locked,
+//!         #[reason(code = "Opened", message = "pushed hard")]
+//!         Shoved,
+//!         #[reason(code = "Opened", message = "pushed gently")]
+//!         Nudged,
+//!     }
 //!
-//!         state Closed:
-//!             on push:
-//!                 when locked => Closed reason Locked: "the door is locked"
-//!                 otherwise   => Open
+//!     trait Reasoned {
+//!         fn reason(&self) -> Reason;
+//!     }
+//!
+//!     impl Reasoned for Push {
+//!         fn reason(&self) -> Reason {
+//!             match self {
+//!                 Push::Hard => Reason::Shoved,
+//!                 Push::Soft => Reason::Nudged,
+//!             }
+//!         }
+//!     }
+//!
+//!     use Door::{Closed, Open};
+//!     use Lock::Locked;
+//!     use Push::{Hard, Soft};
+//!
+//!     #[step]
+//!     pub fn step(door: &Door, push: Push, facts: Facts) -> Option<Transition<Door, Reason>> {
+//!         match door {
+//!             Closed => match (push, facts) {
+//!                 (_, Facts { lock: Locked, .. }) => to(Closed, Reason::Locked),
+//!                 (outcome @ (Hard | Soft), _) => to(Open, outcome.reason()),
+//!             },
+//!             Open => reject(),
+//!         }
 //!     }
 //! }
 //!
-//! use door::{Door, Event, Fact, Facts, Push, step};
+//! use door::{Door, Facts, Lock, Push, step};
 //!
-//! let unlocked = Facts::new(|fact| match fact {
-//!     Fact::Locked => false,
-//! });
-//! let next = step(&Door::Closed, Event::Push(&Push::Hard), unlocked);
-//! assert_eq!(next.map(|t| t.reason.as_str()), Some("Shoved"));
-//! assert!(step(&Door::Open, Event::Push(&Push::Soft), unlocked).is_none());
+//! let unlocked = Facts {
+//!     lock: Lock::Unlocked,
+//! };
+//! let next = step(&Door::Closed, Push::Soft, unlocked);
+//! assert_eq!(
+//!     next.map(|t| (t.state, t.reason.code(), t.reason.message())),
+//!     Some((Door::Open, "Opened", "pushed gently"))
+//! );
+//! assert!(step(&Door::Open, Push::Hard, unlocked).is_none());
 //! ```
 
-/// Name resolution and coverage.
-mod check;
-/// Code generation.
-mod expand;
-/// Guard expressions.
-mod guard;
 /// `#[derive(Reason)]`.
 mod reason;
-/// Syntax tree and parser.
-mod spec;
 /// `#[step]`.
 mod step;
 
 use proc_macro::TokenStream;
 
-/// Check a state machine spec and expand it to a step function; see the crate docs.
-#[proc_macro]
-pub fn machine(input: TokenStream) -> TokenStream {
-    let spec = syn::parse_macro_input!(input as spec::Spec);
-    check::check(spec)
-        .map_or_else(|error| error.to_compile_error(), |machine| expand::expand(&machine))
-        .into()
-}
-
-/// Check a transition function written as plain matches; see [`step`](mod@step).
+/// Check a transition function written as plain matches; see the crate docs.
 #[proc_macro_attribute]
 pub fn step(attr: TokenStream, item: TokenStream) -> TokenStream {
     if !attr.is_empty() {
