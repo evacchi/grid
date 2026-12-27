@@ -41,6 +41,12 @@ use crate::{
 
 /// The lifecycle as a [`machine::machine!`] spec.
 mod lifecycle;
+/// The lifecycle as a [`machine::step`] function; callers move to it from [`lifecycle`].
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "callers switch to the step in the next change")
+)]
+mod phase;
 
 // ---------------------------------------------------------------------------
 // Constants
