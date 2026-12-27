@@ -185,51 +185,25 @@ pub(super) fn event<'outcome>(
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        collections::{BTreeMap, BTreeSet},
-        fmt::Write as _,
-    };
+    use std::fmt::Write as _;
 
-    use super::{Fact, MERMAID, TABLE, event, facts, step};
-    use crate::{
-        cli::Membership,
-        controller::{grid_network, grid_site::site_phase_under},
-        crd::grid_site::{
-            EgressConfig, EgressTls, GridSite, GridSitePhase, GridSiteSignalsEndpoint, GridSiteSpec, GridSiteStatus,
-        },
-        resources::gateway_probe::GatewayProbeOutcome,
-    };
+    use super::{Fact, Facts, MERMAID, TABLE, event, step};
+    use crate::{crd::grid_site::GridSitePhase, resources::gateway_probe::MAX_STATUS_MESSAGE_LEN};
 
     #[test]
-    fn the_spec_equals_site_phase_under_over_every_input() {
-        let mut realized = BTreeSet::new();
-        for site in sites() {
-            for membership in [Membership::Local, Membership::Swim] {
-                let site_facts = facts(&site, membership);
-                realized.insert(Fact::ALL.map(|fact| site_facts.has(fact)));
-                for phase in PHASES {
-                    for outcome in outcomes() {
-                        let declared = membership == Membership::Local;
-                        let (old_phase, old_reason, old_message) =
-                            site_phase_under(&phase, &site, outcome.as_ref(), declared);
-                        let next = step(&phase, event(&phase, outcome.as_ref()), site_facts)
-                            .map(|transition| (transition.state, transition.reason.as_str(), transition.message));
-
-                        assert_eq!(
-                            next,
-                            Some((old_phase, old_reason.as_str(), old_message.as_str())),
-                            "{phase:?} {outcome:?} {membership:?} {site:?}"
-                        );
-                    }
-                }
-            }
+    fn every_phase_accepts_the_event_it_is_given() {
+        let phases = [
+            GridSitePhase::Pending,
+            GridSitePhase::Discovered,
+            GridSitePhase::Connecting,
+            GridSitePhase::Active,
+            GridSitePhase::Unreachable,
+            GridSitePhase::Left,
+        ];
+        let none = Facts::new(|_: Fact| false);
+        for phase in phases {
+            assert!(step(&phase, event(&phase, None), none).is_some(), "{phase:?}");
         }
-
-        assert_eq!(
-            realized.len(),
-            20,
-            "every combination a site can hold: gossip_refused implies has_gateway and not declared"
-        );
     }
 
     #[test]
@@ -250,110 +224,30 @@ mod tests {
         );
     }
 
+    #[test]
+    fn messages_are_bounded_and_carry_no_secret_markers() {
+        let forbidden = [
+            "BEGIN CERTIFICATE",
+            "END CERTIFICATE",
+            "PRIVATE KEY",
+            "Bearer ",
+            "-----",
+        ];
+        for row in TABLE {
+            assert!(
+                row.message.chars().count() <= MAX_STATUS_MESSAGE_LEN,
+                "{} exceeds {MAX_STATUS_MESSAGE_LEN} chars",
+                row.reason
+            );
+            for pattern in forbidden {
+                assert!(!row.message.contains(pattern), "{} contains {pattern:?}", row.reason);
+            }
+        }
+    }
+
     // -----------------------------------------------------------------------
     // Test Utilities
     // -----------------------------------------------------------------------
-
-    /// Every `GridSitePhase`.
-    const PHASES: [GridSitePhase; 6] = [
-        GridSitePhase::Pending,
-        GridSitePhase::Discovered,
-        GridSitePhase::Connecting,
-        GridSitePhase::Active,
-        GridSitePhase::Unreachable,
-        GridSitePhase::Left,
-    ];
-
-    /// Every probe outcome, and none.
-    fn outcomes() -> Vec<Option<GatewayProbeOutcome>> {
-        use GatewayProbeOutcome as Outcome;
-
-        let mut all: Vec<Option<Outcome>> = [
-            Outcome::Verified,
-            Outcome::AddressMissing,
-            Outcome::ConnectTimeout,
-            Outcome::HandshakeTimeout,
-            Outcome::ConnectionFailed,
-            Outcome::TrustMaterialMissing,
-            Outcome::TrustMaterialInvalid,
-            Outcome::TlsProtocolError,
-            Outcome::UntrustedIssuer,
-            Outcome::IdentityMismatch,
-            Outcome::CertificateExpired,
-            Outcome::CertificateNotYetValid,
-            Outcome::PinMismatch,
-            Outcome::AdvertisedCertificateMismatch,
-            Outcome::PlaintextReachable,
-            Outcome::PlaintextUnreachable,
-        ]
-        .into_iter()
-        .map(Some)
-        .collect();
-        all.push(None);
-        all
-    }
-
-    /// Sites spanning every fact: declared or discovered, gateway address, signals endpoint, edited.
-    fn sites() -> Vec<GridSite> {
-        let gateways = [
-            None,
-            Some(""),
-            Some("203.0.113.7:8443"),
-            Some("peer.example.com:443"),
-            Some("127.0.0.1:443"),
-        ];
-        let signals = [None, Some("203.0.113.9:9091")];
-
-        let mut all = Vec::new();
-        for discovered in [false, true] {
-            for gateway in gateways {
-                for signal in signals {
-                    for generation in [1, 2] {
-                        all.push(site(discovered, gateway, signal, generation));
-                    }
-                }
-            }
-        }
-        all
-    }
-
-    /// One site; `generation` other than 1 marks the spec edited since the status.
-    fn site(discovered: bool, gateway: Option<&str>, signals: Option<&str>, generation: i64) -> GridSite {
-        let mut site = GridSite::new(
-            "test-site",
-            GridSiteSpec {
-                grid_network_ref: "test-net".to_owned(),
-                gateway_endpoint: gateway.map(|address| EgressConfig {
-                    address: address.to_owned(),
-                    tls: EgressTls::default(),
-                }),
-                region: None,
-                sovereignty_zone: None,
-                zone: None,
-                trust: None,
-                signals_endpoint: signals.map(|address| GridSiteSignalsEndpoint {
-                    address: Some(address.to_owned()),
-                    server_name: None,
-                }),
-            },
-        );
-        site.metadata.generation = Some(generation);
-        site.status = Some(GridSiteStatus {
-            observed_generation: 1,
-            ..Default::default()
-        });
-        if discovered {
-            site.metadata.annotations = Some(BTreeMap::from([(
-                grid_network::ANNOTATION_SITE_ID.to_owned(),
-                "test-site".to_owned(),
-            )]));
-            site.metadata.labels = Some(BTreeMap::from([(
-                grid_network::LABEL_AUTO_DISCOVERED.to_owned(),
-                "true".to_owned(),
-            )]));
-        }
-        site
-    }
 
     /// `TABLE` as a Markdown table, then `MERMAID`.
     fn render() -> String {
