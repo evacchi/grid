@@ -41,6 +41,13 @@ use crate::{
     rollup,
 };
 
+/// The lifecycle as a [`machine::machine!`] spec; callers move to it from [`site_phase_under`].
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "callers switch to the spec in the next change")
+)]
+mod lifecycle;
+
 // ---------------------------------------------------------------------------
 // Constants
 // ---------------------------------------------------------------------------

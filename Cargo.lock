@@ -2820,6 +2820,7 @@ dependencies = [
  "k8s-openapi",
  "kube",
  "kube-runtime",
+ "machine",
  "openssl",
  "openssl-sys",
  "pem",
