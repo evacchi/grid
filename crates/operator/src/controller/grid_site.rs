@@ -29,9 +29,7 @@ use crate::{
     },
     error::OperatorError,
     resources::{
-        gateway_probe::{
-            CanonicalFingerprint, GatewayProbeOutcome, probe_transition, validate_canonical_pins, validate_server_name,
-        },
+        gateway_probe::{CanonicalFingerprint, GatewayProbeOutcome, validate_canonical_pins, validate_server_name},
         secret::read_secret_bytes,
         tls_probe::{
             PeerIdentity, build_tls_config, first_cert_der_from_pem, parse_ca_roots, parse_client_certs,
@@ -40,6 +38,8 @@ use crate::{
     },
     rollup,
 };
+
+mod phase;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -126,13 +126,16 @@ pub async fn reconcile(site: Arc<GridSite>, ctx: Arc<SiteContext>) -> Result<Act
     };
 
     let probed = outcome.is_some();
-    let (next_phase, reason, message) = site_phase_for_gateway(
+    let Some((next_phase, reason, message)) = site_phase_for_gateway(
         current_phase,
         &probe_site,
         outcome.as_ref(),
         ctx.membership,
         gateway_source,
-    );
+    ) else {
+        // Unreachable: every phase accepts the event `phase::event` picks for it.
+        return Ok(Action::requeue(REQUEUE_INTERVAL));
+    };
     Box::pin(update_status(
         &site,
         client.as_ref(),
@@ -235,132 +238,48 @@ fn apply_local_gateway_address<'site>(
 }
 
 /// Advance a site's phase, giving the own site an actionable reason when its endpoint is absent.
+///
+/// `None` when `current` accepts no lifecycle event.
 fn site_phase_for_gateway(
     current: &GridSitePhase,
     site: &GridSite,
     outcome: Option<&GatewayProbeOutcome>,
     membership: crate::cli::Membership,
     gateway_source: GatewayAddressSource,
-) -> (GridSitePhase, String, String) {
-    let (phase, reason, message) =
-        site_phase_under(current, site, outcome, membership == crate::cli::Membership::Local);
-    if gateway_source == GatewayAddressSource::Undeclared && phase != GridSitePhase::Left {
-        return (
-            phase,
+) -> Option<(GridSitePhase, String, String)> {
+    let event = phase::event(current, outcome);
+    let (next, reason) = phase::step(current, event, phase::facts(site, membership))?;
+    if gateway_source == GatewayAddressSource::Undeclared && next != GridSitePhase::Left {
+        return Some((
+            next,
             "GatewayAddressMissing".to_owned(),
             "this site's gateway address is not declared or discoverable; set gateway.address in the operator configuration"
                 .to_owned(),
-        );
+        ));
     }
-    (phase, reason, message)
+    Some((next, reason.code().to_owned(), reason.message().to_owned()))
 }
 
-/// The next lifecycle phase under Swim membership, as [`site_phase_under`] with `declared` false.
+/// The next lifecycle phase of a peer site under Swim membership.
 #[cfg(test)]
 pub(crate) fn site_phase_next(
     current: &GridSitePhase,
     site: &GridSite,
     outcome: Option<&GatewayProbeOutcome>,
 ) -> (GridSitePhase, String, String) {
-    site_phase_under(current, site, outcome, false)
+    site_phase(current, site, outcome, crate::cli::Membership::Swim)
 }
 
-/// Determine the next lifecycle phase for a [`GridSite`].
-///
-/// Pure function: the caller supplies the probe `outcome` (from
-/// [`evaluate_gateway`]) for phases that require it.  Phases that do
-/// not need a probe (`Pending`, `Discovered`, `Left`) ignore `outcome`.
-/// Under `declared` membership a declared site with a dialable gateway endpoint leaves
-/// `Pending` without discovery.
-///
-/// Returns `(next_phase, reason, message)`.  `reason` is machine-readable;
-/// `message` is human-readable and never contains private material.
-pub(crate) fn site_phase_under(
+/// The next lifecycle phase of a peer site under `membership`.
+#[cfg(test)]
+fn site_phase(
     current: &GridSitePhase,
     site: &GridSite,
     outcome: Option<&GatewayProbeOutcome>,
-    declared: bool,
+    membership: crate::cli::Membership,
 ) -> (GridSitePhase, String, String) {
-    let has_egress_address = site
-        .spec
-        .gateway_endpoint
-        .as_ref()
-        .is_some_and(|e| !e.address.trim().is_empty());
-
-    match current {
-        GridSitePhase::Pending
-            if declared && has_egress_address && is_declared(site) && site.signals_endpoint(None).is_some() =>
-        {
-            (
-                GridSitePhase::Connecting,
-                "EndpointsDeclared".to_owned(),
-                "gateway and signals endpoints declared; awaiting control-plane trust verification".to_owned(),
-            )
-        },
-        GridSitePhase::Pending if declared && is_declared(site) && !has_egress_address => (
-            GridSitePhase::Pending,
-            "GatewayAddressMissing".to_owned(),
-            "no gateway endpoint declared; set spec.gatewayEndpoint.address".to_owned(),
-        ),
-        GridSitePhase::Pending if declared && is_declared(site) => (
-            GridSitePhase::Pending,
-            "SignalsAddressMissing".to_owned(),
-            "no dialable signals endpoint; set spec.signalsEndpoint or a dialable spec.gatewayEndpoint.address"
-                .to_owned(),
-        ),
-        GridSitePhase::Pending => (
-            GridSitePhase::Pending,
-            "AwaitingDiscovery".to_owned(),
-            "site record created; waiting for SWIM discovery to advance to Discovered".to_owned(),
-        ),
-        GridSitePhase::Discovered | GridSitePhase::Connecting | GridSitePhase::Active | GridSitePhase::Unreachable
-            if gossip_address_refused(site) =>
-        {
-            (
-                GridSitePhase::Discovered,
-                "GossipedAddressRefused".to_owned(),
-                "gossiped address is not a dialable literal IP:port; set spec.gatewayEndpoint.address".to_owned(),
-            )
-        },
-        GridSitePhase::Discovered => {
-            if has_egress_address {
-                (
-                    GridSitePhase::Connecting,
-                    "GatewayAddressKnown".to_owned(),
-                    "gateway address present; awaiting control-plane trust verification".to_owned(),
-                )
-            } else {
-                (
-                    GridSitePhase::Discovered,
-                    "GatewayAddressMissing".to_owned(),
-                    "gateway address not yet available; cannot advance to Connecting".to_owned(),
-                )
-            }
-        },
-        GridSitePhase::Left => (
-            GridSitePhase::Left,
-            "Left".to_owned(),
-            "site has left the grid".to_owned(),
-        ),
-        GridSitePhase::Connecting | GridSitePhase::Active | GridSitePhase::Unreachable => {
-            let outcome = outcome.unwrap_or(&GatewayProbeOutcome::AddressMissing);
-            let t = probe_transition(current, outcome);
-            // Unreachable keeps a verified spec routable under poll, so an edit no probe has
-            // verified cannot hold it.
-            let edited = site
-                .status
-                .as_ref()
-                .is_some_and(|status| status.observed_generation != site.metadata.generation.unwrap_or(0));
-            if edited && t.phase == GridSitePhase::Unreachable {
-                return (
-                    GridSitePhase::Connecting,
-                    "SpecUnverified".to_owned(),
-                    "gateway endpoint changed and no probe has verified it".to_owned(),
-                );
-            }
-            (t.phase, t.reason.to_owned(), t.message)
-        },
-    }
+    site_phase_for_gateway(current, site, outcome, membership, GatewayAddressSource::Peer)
+        .unwrap_or_else(|| std::process::abort())
 }
 
 /// Whether `site` was declared rather than created by SWIM discovery.
@@ -1153,7 +1072,7 @@ mod tests {
     #[test]
     fn pending_declared_with_both_endpoints_advances_to_connecting() {
         let site = declared_at("peer.example.com:443");
-        let (next, reason, _msg) = site_phase_under(&GridSitePhase::Pending, &site, None, true);
+        let (next, reason, _msg) = site_phase(&GridSitePhase::Pending, &site, None, crate::cli::Membership::Local);
         assert_eq!(next, GridSitePhase::Connecting, "declared endpoints need no discovery");
         assert_eq!(reason, "EndpointsDeclared");
     }
@@ -1170,7 +1089,8 @@ mod tests {
             None,
             crate::cli::Membership::Local,
             source,
-        );
+        )
+        .unwrap_or_else(|| std::process::abort());
         assert_eq!(next, GridSitePhase::Pending, "no gateway, no endpoints");
         assert_eq!(reason, "GatewayAddressMissing");
         assert!(
@@ -1199,7 +1119,8 @@ mod tests {
             None,
             crate::cli::Membership::Local,
             source,
-        );
+        )
+        .unwrap_or_else(|| std::process::abort());
         assert_eq!(
             next,
             GridSitePhase::Connecting,
@@ -1238,7 +1159,7 @@ mod tests {
     fn pending_declared_with_an_undialable_gateway_endpoint_stays_pending() {
         for address in ["127.0.0.1:443", "169.254.169.254:80", "https://peer:443", "peer"] {
             let site = declared_at(address);
-            let (next, reason, _msg) = site_phase_under(&GridSitePhase::Pending, &site, None, true);
+            let (next, reason, _msg) = site_phase(&GridSitePhase::Pending, &site, None, crate::cli::Membership::Local);
             assert_eq!(
                 next,
                 GridSitePhase::Pending,
@@ -1254,7 +1175,7 @@ mod tests {
     #[test]
     fn pending_declared_peer_without_a_gateway_reports_missing_under_local() {
         let site = site_no_egress(Some(GridSitePhase::Pending));
-        let (next, reason, message) = site_phase_under(&GridSitePhase::Pending, &site, None, true);
+        let (next, reason, message) = site_phase(&GridSitePhase::Pending, &site, None, crate::cli::Membership::Local);
         assert_eq!(next, GridSitePhase::Pending, "nothing declared to advance on");
         assert_eq!(reason, "GatewayAddressMissing");
         assert!(
@@ -1266,7 +1187,7 @@ mod tests {
     #[test]
     fn under_swim_a_site_without_endpoints_still_waits_for_discovery() {
         let site = site_no_egress(Some(GridSitePhase::Pending));
-        let (next, reason, _msg) = site_phase_under(&GridSitePhase::Pending, &site, None, false);
+        let (next, reason, _msg) = site_phase(&GridSitePhase::Pending, &site, None, crate::cli::Membership::Swim);
         assert_eq!(next, GridSitePhase::Pending, "discovery advances it");
         assert_eq!(reason, "AwaitingDiscovery");
     }
@@ -1278,7 +1199,7 @@ mod tests {
             grid_network::LABEL_AUTO_DISCOVERED.to_owned(),
             "true".to_owned(),
         )]));
-        let (next, reason, _msg) = site_phase_under(&GridSitePhase::Pending, &site, None, true);
+        let (next, reason, _msg) = site_phase(&GridSitePhase::Pending, &site, None, crate::cli::Membership::Local);
         assert_eq!(next, GridSitePhase::Pending, "discovery owns a stub's lifecycle");
         assert_eq!(reason, "AwaitingDiscovery");
     }
