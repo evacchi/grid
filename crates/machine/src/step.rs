@@ -17,6 +17,16 @@
 //! No guards and no other calls: rustc's exhaustiveness checks the coverage
 //! of every fact, `unreachable_patterns` catches a shadowed arm, and the step
 //! cannot reach outside its arguments.
+//!
+//! A state may carry data. The arm binds it and builds the next state's from
+//! the step's arguments alone:
+//!
+//! ```text
+//! Held(record) => match event {
+//!     Rotate(key) => to(Held(Record { current: key, previous: Some(record.current) }), Reason::Rotated),
+//!     Freeze => to(Frozen(*record), Reason::Forked),
+//! }
+//! ```
 
 use proc_macro2::{Span, TokenStream};
 use quote::{ToTokens as _, quote};
@@ -49,6 +59,9 @@ struct Row {
 
     /// Next state.
     to: String,
+
+    /// The data the next state carries, as written; empty when it carries none.
+    data: String,
 
     /// The reason expression, evaluated by the generated `table()`.
     reason: TokenStream,
@@ -259,11 +272,7 @@ impl Walker<'_> {
         if !function.path.is_ident("to") {
             return Err(error());
         }
-        let Expr::Path(target) = target else {
-            return Err(syn::Error::new(target.span(), "the next state is a variant"));
-        };
-
-        let to = last_segment(&target.path);
+        let (to, data) = next_state(target)?;
         let from = states(context);
         for state in &from {
             self.edge(state, context, &to);
@@ -278,6 +287,7 @@ impl Walker<'_> {
                     .and_then(pattern_text)
                     .unwrap_or_else(|| OTHERWISE.to_owned()),
                 to: to.clone(),
+                data: data.clone(),
                 reason,
             });
         }
@@ -292,6 +302,7 @@ impl Walker<'_> {
                 rule.on.clone(),
                 rule.when.clone(),
                 rule.to.clone(),
+                rule.data.clone(),
                 rule.reason.to_string(),
             )
         };
@@ -315,6 +326,77 @@ impl Walker<'_> {
             self.edges.push(line);
         }
     }
+}
+
+/// The variant a `to` call names, and the data it carries as written.
+///
+/// # Errors
+///
+/// A target that is not `Variant` or `Variant(data, ..)`, or data that is not pure.
+fn next_state(target: &Expr) -> syn::Result<(String, String)> {
+    let error = || {
+        syn::Error::new(
+            target.span(),
+            "the next state is a variant, or a variant with its data",
+        )
+    };
+    if let Expr::Path(variant) = target {
+        return Ok((last_segment(&variant.path), String::new()));
+    }
+
+    let Expr::Call(call) = target else {
+        return Err(error());
+    };
+    let Expr::Path(variant) = call.func.as_ref() else {
+        return Err(error());
+    };
+
+    let mut data = Vec::new();
+    for arg in &call.args {
+        pure(arg)?;
+        data.push(arg.to_token_stream().to_string());
+    }
+
+    Ok((last_segment(&variant.path), data.join(", ")))
+}
+
+/// Check `expr` only reads and constructs: paths, fields, literals, `*x`, struct
+/// literals and tuple constructors.
+///
+/// # Errors
+///
+/// Any other expression, e.g. a function or method call.
+#[expect(
+    clippy::wildcard_enum_match_arm,
+    reason = "syn::Expr is non-exhaustive; every other expression is refused"
+)]
+fn pure(expr: &Expr) -> syn::Result<()> {
+    match expr {
+        Expr::Path(_) | Expr::Lit(_) => Ok(()),
+        Expr::Field(field) => pure(&field.base),
+        Expr::Paren(paren) => pure(&paren.expr),
+        Expr::Unary(unary) if matches!(unary.op, syn::UnOp::Deref(_)) => pure(&unary.expr),
+        Expr::Struct(literal) => literal
+            .fields
+            .iter()
+            .map(|field| &field.expr)
+            .chain(literal.rest.as_deref())
+            .try_for_each(pure),
+        Expr::Call(call) if constructs(&call.func) => call.args.iter().try_for_each(pure),
+        other => Err(syn::Error::new(
+            other.span(),
+            "state data is built from the step's arguments: fields, literals and constructors, no calls",
+        )),
+    }
+}
+
+/// Whether `function` names a tuple constructor: a path ending in a capitalized segment.
+fn constructs(function: &Expr) -> bool {
+    let Expr::Path(path) = function else {
+        return false;
+    };
+
+    last_segment(&path.path).starts_with(char::is_uppercase)
 }
 
 /// `{ expr }` to `expr`.
@@ -458,7 +540,8 @@ fn pattern_text(pat: &Pat) -> Option<String> {
         Pat::Wild(_) | Pat::Rest(_) => None,
         Pat::Ident(ident) => match &ident.subpat {
             Some((_, sub)) => pattern_text(sub),
-            None => Some(ident.ident.to_string()),
+            // A lowercase name binds; it constrains nothing.
+            None => Some(ident.ident.to_string()).filter(|name| name.starts_with(char::is_uppercase)),
         },
         Pat::Path(path) => Some(last_segment(&path.path)),
         Pat::Paren(paren) => pattern_text(&paren.pat),
@@ -507,10 +590,11 @@ fn table(vis: &syn::Visibility, reason_type: &Type, rows: &[Row], edges: &[Strin
             on,
             when,
             to,
+            data,
             reason,
         } = row;
         quote! {
-            Row { from: &[#(#from),*], on: #on, when: #when, to: #to, reason: #reason }
+            Row { from: &[#(#from),*], on: #on, when: #when, to: #to, data: #data, reason: #reason }
         }
     });
     let mut diagram = String::from("stateDiagram-v2\n");
@@ -533,6 +617,8 @@ fn table(vis: &syn::Visibility, reason_type: &Type, rows: &[Row], edges: &[Strin
             #vis when: &'static str,
             /// Next state.
             #vis to: &'static str,
+            /// The data the next state carries, as written; empty when it carries none.
+            #vis data: &'static str,
             /// Reason.
             #vis reason: #reason_type,
         }
@@ -571,6 +657,45 @@ mod tests {
         });
 
         assert_eq!(error, None, "a step in the subset expands");
+    }
+
+    #[test]
+    fn a_state_may_carry_data() {
+        let error = error(quote! {
+            fn step(name: &Name, event: Event) -> Option<Transition<Name, Reason>> {
+                match name {
+                    Free => reject(),
+                    Held(record) => match event {
+                        Rotate(key) => to(
+                            Held(Record { current: key, previous: Some(record.current), ..*record }),
+                            Reason::Rotated,
+                        ),
+                        Freeze => to(Frozen(*record), Reason::Forked),
+                    },
+                    Frozen(_) => reject(),
+                }
+            }
+        });
+
+        assert_eq!(error, None, "data built from the arguments expands");
+    }
+
+    #[test]
+    fn state_data_cannot_call_out() {
+        let error = error(quote! {
+            fn step(name: &Name, event: Event) -> Option<Transition<Name, Reason>> {
+                match name {
+                    Held(record) => to(Held(record.rotated()), Reason::Rotated),
+                    _ => reject(),
+                }
+            }
+        });
+
+        assert_eq!(
+            error.as_deref(),
+            Some("state data is built from the step's arguments: fields, literals and constructors, no calls"),
+            "a call hides what the data becomes"
+        );
     }
 
     #[test]

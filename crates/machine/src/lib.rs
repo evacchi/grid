@@ -105,6 +105,89 @@
 //! );
 //! assert!(step(&Door::Open, Push::Hard, unlocked).is_none());
 //! ```
+//!
+//! A state may carry data. An arm binds it, and builds the next state's data
+//! from the step's arguments alone: fields, literals and constructors, no calls.
+//!
+//! ```
+//! mod site {
+//!     use machine::{Reason, step};
+//!
+//!     #[derive(Clone, Copy, Debug, PartialEq)]
+//!     pub struct Record {
+//!         pub current: u8,
+//!         pub previous: Option<u8>,
+//!     }
+//!
+//!     #[derive(Clone, Copy, Debug, PartialEq)]
+//!     pub enum Name {
+//!         Free,
+//!         Held(Record),
+//!         Frozen(Record),
+//!     }
+//!
+//!     #[derive(Clone, Copy, Debug)]
+//!     pub enum Event {
+//!         Enroll(u8),
+//!         Rotate(u8),
+//!         Fork,
+//!     }
+//!
+//!     #[derive(Clone, Copy, Debug, PartialEq, Reason)]
+//!     pub enum Reason {
+//!         #[reason(message = "enrolled")]
+//!         Enrolled,
+//!         #[reason(message = "the new key is current")]
+//!         Rotated,
+//!         #[reason(message = "a second holder appeared")]
+//!         Forked,
+//!     }
+//!
+//!     use Event::{Enroll, Fork, Rotate};
+//!     use Name::{Free, Frozen, Held};
+//!
+//!     #[step]
+//!     pub fn step(name: &Name, event: Event) -> Option<Transition<Name, Reason>> {
+//!         match name {
+//!             Free => match event {
+//!                 Enroll(key) => to(
+//!                     Held(Record {
+//!                         current: key,
+//!                         previous: None,
+//!                     }),
+//!                     Reason::Enrolled,
+//!                 ),
+//!                 Rotate(_) | Fork => reject(),
+//!             },
+//!             Held(record) => match event {
+//!                 Rotate(key) => to(
+//!                     Held(Record {
+//!                         current: key,
+//!                         previous: Some(record.current),
+//!                     }),
+//!                     Reason::Rotated,
+//!                 ),
+//!                 Fork => to(Frozen(*record), Reason::Forked),
+//!                 Enroll(_) => reject(),
+//!             },
+//!             Frozen(_) => reject(),
+//!         }
+//!     }
+//! }
+//!
+//! use site::{Event, Name, Record, step};
+//!
+//! let held = Name::Held(Record {
+//!     current: 1,
+//!     previous: None,
+//! });
+//! let rotated = Name::Held(Record {
+//!     current: 2,
+//!     previous: Some(1),
+//! });
+//! assert_eq!(step(&held, Event::Rotate(2)).map(|next| next.state), Some(rotated));
+//! assert!(step(&rotated, Event::Enroll(3)).is_none());
+//! ```
 
 /// `#[derive(Reason)]`.
 mod reason;
