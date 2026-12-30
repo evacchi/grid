@@ -568,21 +568,15 @@ impl MemoryStore {
             })
             .ok_or(StoreError::TokenInvalid)?;
 
-        // Sign before consuming, so a signing failure leaves the token unspent.
-        let signed = if inner.issued_names.contains_key(&pin.site_name) {
-            Err(StoreError::NameTaken)
-        } else if !allow_deleted_name && inner.deleted_names.contains(&pin.site_name) {
-            Err(StoreError::NameDeleted)
-        } else {
-            sign(&pin)
-        };
-        let issued = match signed {
-            Err(lost @ StoreError::NameDeleted) => {
-                inner.forget(token_id);
-                return Err(lost);
-            },
-            signed => signed?,
-        };
+        // Sign before anything else, so a signing failure leaves the token unspent.
+        let issued = sign(&pin)?;
+        if inner.issued_names.contains_key(&pin.site_name) {
+            return Err(StoreError::NameTaken);
+        }
+        if !allow_deleted_name && inner.deleted_names.contains(&pin.site_name) {
+            inner.forget(token_id);
+            return Err(StoreError::NameDeleted);
+        }
         if !inner.enrolled_keys.insert(issued.public_key_sha256.clone()) {
             return Err(StoreError::KeyReused);
         }
@@ -724,7 +718,7 @@ mod token_id_tests {
     use time::OffsetDateTime;
     use uuid::Uuid;
 
-    use super::{MemoryStore, NewSiteToken, StoreError};
+    use super::{MemoryStore, NewSiteToken, SeedRecord, StoreError};
 
     #[test]
     fn token_id_mint_is_retryable_only_for_the_same_token() -> Result<(), StoreError> {
@@ -782,6 +776,33 @@ mod token_id_tests {
         });
         assert!(matches!(result, Err(StoreError::KeyMismatch)));
         assert!(store.token_valid("bound-token")?);
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_signing_keeps_the_token_of_a_deleted_name() -> Result<(), StoreError> {
+        let store = MemoryStore::default();
+        store.mint_site_token(NewSiteToken {
+            token_id: Some(Uuid::new_v4()),
+            token_sha256: "early-token".to_owned(),
+            public_key_sha256: None,
+            site_name: "west".to_owned(),
+            grid_network_ref: "site-invite".to_owned(),
+            issued_by: "siteinvite/test".to_owned(),
+            expires_at: OffsetDateTime::now_utc().saturating_add(time::Duration::hours(1)),
+            allow_deleted_name: false,
+        })?;
+        store.seed_reserved(&SeedRecord {
+            site_name: "west".to_owned(),
+            key_sha256: "a".repeat(64),
+            generation: 1,
+            issued_at: OffsetDateTime::now_utc(),
+        })?;
+        store.delete_enrollment("west")?;
+
+        let result = store.redeem_and_issue("early-token", |_pin| Err(StoreError::KeyMismatch));
+        assert!(matches!(result, Err(StoreError::KeyMismatch)), "signing comes first");
+        assert!(store.token_valid("early-token")?, "a failed signing spends nothing");
         Ok(())
     }
 }
