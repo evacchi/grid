@@ -977,6 +977,7 @@ dependencies = [
  "http-body-util",
  "k8s-openapi",
  "kube",
+ "machine",
  "openssl",
  "pem",
  "rcgen",

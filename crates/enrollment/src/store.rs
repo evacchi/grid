@@ -13,6 +13,8 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 #[cfg(test)]
+mod lifecycle;
+#[cfg(test)]
 mod lifecycle_model;
 pub mod postgres;
 pub mod renewal;
