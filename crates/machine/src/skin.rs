@@ -3,7 +3,7 @@
 //! ```text
 //! state Held(Record):                                Name::Held(old) => match event {
 //!     on Renew:                                          Event::Renew(event) => match facts {
-//!         connects_with stray => stay, Forked                Facts { connects_with: ConnectsWith::Stray { .. }, .. }
+//!         connects_with Stray => stay, Forked                Facts { connects_with: ConnectsWith::Stray { .. }, .. }
 //!                                                                => to(Name::Held(*old), Reason::Forked),
 //!         otherwise => Held, Rotated                         _ => to(Name::Held(Record { current: event.key, ..*old }),
 //!                                                                    Reason::Rotated),
@@ -91,7 +91,7 @@ struct On {
     rules: Vec<Rule>,
 }
 
-/// `connects_with current, asks_for previous => stay, KeyReused`.
+/// `connects_with Current, asks_for Previous => stay, KeyReused`.
 struct Rule {
     /// Where the rule starts: its first word, or `otherwise`.
     start: Span,
@@ -103,7 +103,7 @@ struct Rule {
     then: Then,
 }
 
-/// `token absent | expired`, or `old.origin invite`.
+/// `token Absent | Expired`, or `old.origin Invite`.
 struct Condition {
     /// Whether it reads the state's data, rather than a fact.
     source: Source,
@@ -111,7 +111,7 @@ struct Condition {
     /// The field, named after its type.
     word: Ident,
 
-    /// The variants that satisfy it, in snake case.
+    /// The variants that satisfy it.
     values: Vec<Ident>,
 }
 
@@ -294,7 +294,7 @@ impl Parse for Condition {
         };
         let word: Ident = input.parse()?;
         if !input.peek(Ident) {
-            return Err(input.error(format!("expected a value: `{word} some_value`")));
+            return Err(input.error(format!("expected a value: `{word} SomeValue`")));
         }
 
         let mut values = vec![input.parse()?];
@@ -603,11 +603,8 @@ fn fields(ty: &TokenStream, rule: &Rule, source: Source) -> TokenStream {
 
     let patterns = conditions.iter().map(|Condition { word, values, .. }| {
         let fact = pascal_case(word);
-        let variants = values.iter().map(|value| {
-            let variant = pascal_case(value);
-            // Braces match a variant whether or not it carries data.
-            quote! { #fact::#variant { .. } }
-        });
+        // Braces match a variant whether or not it carries data.
+        let variants = values.iter().map(|value| quote! { #fact::#value { .. } });
         quote! { #word: #(#variants)|* }
     });
     let ty = respan(ty.clone(), first.word.span());
@@ -688,7 +685,7 @@ mod tests {
             state Held(Record):
                 on Enroll => stay, Taken
                 on Rotate:
-                    old.origin seeded, asks_for same_key | previous => stay, KeyReused
+                    old.origin Seeded, asks_for SameKey | Previous => stay, KeyReused
                     otherwise => Held, Rotated
             result Enrolled:
                 current = event.key
@@ -779,7 +776,7 @@ mod tests {
                 "`Enrolled` reads `old`, but `Free` carries no data",
             ),
             (
-                quote! { state Free: on Enroll: old.origin seeded => stay, Taken },
+                quote! { state Free: on Enroll: old.origin Seeded => stay, Taken },
                 "`Free` carries no data",
             ),
             (
@@ -796,7 +793,7 @@ mod tests {
             ),
             (
                 quote! { state Free: on Enroll: history => stay, Taken },
-                "expected a value: `history some_value`",
+                "expected a value: `history SomeValue`",
             ),
             (quote! { state Free: }, "unexpected end of input, expected `on Event:`"),
             (quote! { rule Free: }, "expected `state Name:` or `result Name:`"),

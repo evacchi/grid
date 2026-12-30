@@ -254,14 +254,14 @@
 //!
 //!         state Free:
 //!             on Enroll:
-//!                 key_history enrolled_before  => stay, KeyReused
+//!                 key_history EnrolledBefore   => stay, KeyReused
 //!                 otherwise                    => Held, Enrolled
 //!             on Rotate                        => reject
 //!
 //!         state Held(Record):
 //!             on Enroll                        => stay, Taken
 //!             on Rotate:
-//!                 key_history enrolled_before  => stay, KeyReused
+//!                 key_history EnrolledBefore   => stay, KeyReused
 //!                 otherwise                    => Held, Rotated
 //!
 //!         result Enrolled:
@@ -292,8 +292,8 @@
 //! );
 //! ```
 //!
-//! - `connects_with current` requires the fact `connects_with` to be `ConnectsWith::Current`. `a | b` allows either
-//!   value, `,` requires both conditions, and `old.origin invite` reads the state's data. The first matching rule wins.
+//! - `connects_with Current` requires the fact `connects_with` to be `ConnectsWith::Current`. `A | B` allows either
+//!   value, `,` requires both conditions, and `old.origin Invite` reads the state's data. The first matching rule wins.
 //! - `stay` keeps the state and its data. `Held, Rotated` moves to `Held`, with the data `result Rotated:` writes; a
 //!   field it does not list keeps its value. `result Redeemed = event` writes all of it at once.
 //! - In a result, `old` is the data before the event and `event` is the event's. No line sees another's effect, so

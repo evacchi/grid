@@ -236,11 +236,11 @@ pub(super) mod token {
 
         state Absent:
             on Mint:
-                name held | frozen                    => stay, NameTaken
-                name deleted, opt_in refuses          => stay, NameDeleted
-                pin outstanding                       => stay, TokenOutstanding
-                digest in_use                         => stay, DigestInUse
-                expiry behind                         => Expired, Minted
+                name Held | Frozen                    => stay, NameTaken
+                name Deleted, opt_in Refuses          => stay, NameDeleted
+                pin Outstanding                       => stay, TokenOutstanding
+                digest InUse                          => stay, DigestInUse
+                expiry Behind                         => Expired, Minted
                 otherwise                             => Live, Minted
             on Redeem                                 => stay, TokenInvalid
             on Revoke                                 => stay, NotFound
@@ -248,22 +248,22 @@ pub(super) mod token {
 
         state Live:
             on Mint:
-                retry same                            => stay, Retried
+                retry Same                            => stay, Retried
                 otherwise                             => stay, IdInUse
             on Redeem:
                 // Signing comes first, so its failure never costs the site its token.
-                sign failed                           => stay, SignFailed
-                name held | frozen                    => stay, NameTaken
+                sign Failed                           => stay, SignFailed
+                name Held | Frozen                    => stay, NameTaken
                 // A token that lost its name is removed, not kept for a retry.
-                name deleted, opt_in refuses          => Absent, NameDeleted
-                history enrolled                      => stay, KeyReused
+                name Deleted, opt_in Refuses          => Absent, NameDeleted
+                history Enrolled                      => stay, KeyReused
                 otherwise                             => Spent, Redeemed
             on Revoke                                 => Absent, Revoked
             on Expire                                 => Expired, Lapsed
 
         state Expired:
             on Mint:
-                retry same                            => stay, Retried
+                retry Same                            => stay, Retried
                 otherwise                             => stay, IdInUse
             on Redeem                                 => stay, TokenInvalid
             on Revoke                                 => Absent, Revoked
@@ -272,7 +272,7 @@ pub(super) mod token {
         // Carries the enrollment that spent it.
         state Spent(Uuid):
             on Mint:
-                retry same                            => stay, Retried
+                retry Same                            => stay, Retried
                 otherwise                             => stay, IdInUse
             on Redeem                                 => stay, TokenInvalid
             // The row stays as issuance provenance.
@@ -603,9 +603,9 @@ pub(super) mod name {
 
         state Free:
             on Redeem:
-                token absent | expired | spent => stay, TokenInvalid
-                sign failed                    => stay, SignFailed
-                history enrolled               => stay, KeyReused
+                token Absent | Expired | Spent => stay, TokenInvalid
+                sign Failed                    => stay, SignFailed
+                history Enrolled               => stay, KeyReused
                 otherwise                      => Held, Redeemed
             on Seed                            => Held, Registered
             on Renew                           => stay, UnknownSite
@@ -613,10 +613,10 @@ pub(super) mod name {
 
         state Deleted:
             on Redeem:
-                token absent | expired | spent => stay, TokenInvalid
-                sign failed                    => stay, SignFailed
-                opt_in refuses                 => stay, NameDeleted
-                history enrolled               => stay, KeyReused
+                token Absent | Expired | Spent => stay, TokenInvalid
+                sign Failed                    => stay, SignFailed
+                opt_in Refuses                 => stay, NameDeleted
+                history Enrolled               => stay, KeyReused
                 otherwise                      => Held, Redeemed
             // A seed does not read the deleted names.
             on Seed                            => Held, Registered
@@ -625,51 +625,51 @@ pub(super) mod name {
 
         state Held(Record):
             on Redeem:
-                token absent | expired | spent => stay, TokenInvalid
-                sign failed                    => stay, SignFailed
+                token Absent | Expired | Spent => stay, TokenInvalid
+                sign Failed                    => stay, SignFailed
                 otherwise                      => stay, NameTaken
 
             on Renew:
                 // The request names a key the record already holds, or one enrolled before.
-                asks_for same_key                         => stay, KeyReused
-                connects_with current, asks_for previous  => stay, KeyReused
-                connects_with current, history enrolled   => stay, KeyReused
+                asks_for SameKey                          => stay, KeyReused
+                connects_with Current, asks_for Previous  => stay, KeyReused
+                connects_with Current, history Enrolled   => stay, KeyReused
 
                 // The current key rotates.
-                connects_with current, sign failed        => stay, SignFailed
-                connects_with current                     => Held, Rotated
+                connects_with Current, sign Failed        => stay, SignFailed
+                connects_with Current                     => Held, Rotated
 
                 // The replaced key retries a renewal whose response was lost.
-                connects_with previous, asks_for current, sign failed => stay, SignFailed
-                connects_with previous, asks_for current  => Held, Resigned
+                connects_with Previous, asks_for Current, sign Failed => stay, SignFailed
+                connects_with Previous, asks_for Current  => Held, Resigned
 
                 // Any other leaf: from another incarnation, or a second holder.
-                leaf before_epoch                         => stay, Superseded
-                leaf after_record                         => stay, RecordBehind
+                leaf BeforeEpoch                          => stay, Superseded
+                leaf AfterRecord                          => stay, RecordBehind
                 otherwise                                 => Frozen, Forked
 
             on Seed:
-                old.origin invite              => stay, NotReserved
-                seed_age older                 => stay, SeedOlder
-                seed_age same                  => stay, SeedUnchanged
-                seed_key known                 => Held, Acknowledged
+                old.origin Invite              => stay, NotReserved
+                seed_age Older                 => stay, SeedOlder
+                seed_age Same                  => stay, SeedUnchanged
+                seed_key Known                 => Held, Acknowledged
                 otherwise                      => Held, Reset
 
             on Delete                          => Deleted, Removed
 
         state Frozen(Record):
             on Redeem:
-                token absent | expired | spent => stay, TokenInvalid
-                sign failed                    => stay, SignFailed
+                token Absent | Expired | Spent => stay, TokenInvalid
+                sign Failed                    => stay, SignFailed
                 otherwise                      => stay, NameTaken
 
             on Renew                           => stay, Frozen
 
             on Seed:
-                old.origin invite              => stay, NotReserved
-                seed_age older                 => stay, SeedOlder
-                seed_age same                  => stay, SeedUnchanged
-                seed_key known                 => Frozen, Acknowledged
+                old.origin Invite              => stay, NotReserved
+                seed_age Older                 => stay, SeedOlder
+                seed_age Same                  => stay, SeedUnchanged
+                seed_key Known                 => Frozen, Acknowledged
                 // Only a seed for a key the record never held clears a freeze.
                 otherwise                      => Held, Reset
 
