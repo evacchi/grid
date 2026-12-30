@@ -1495,6 +1495,7 @@ name = "grid-signals"
 version = "0.3.2"
 dependencies = [
  "dashmap",
+ "machine",
 ]
 
 [[package]]

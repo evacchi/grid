@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 dashmap = { workspace = true }
+machine = { path = "../machine" }
 
 [lints]
 workspace = true
