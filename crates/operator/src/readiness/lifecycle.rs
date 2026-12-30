@@ -14,7 +14,7 @@
 //! `Busy` is a zero while the engine answers. The EPP counts endpoints whose metrics are
 //! fresh, so a saturated engine whose /metrics answers late reads as zero while it serves.
 
-use machine::{Facts, step};
+use machine::{Facts, machine};
 
 // ---------------------------------------------------------------------------
 // States
@@ -77,10 +77,6 @@ pub(super) enum Engine {
     Silent,
 }
 
-use Count::{Missing, Zero};
-use Endpoints::{Busy, Doubted, Down, Recovering, Serving, Uncounted};
-use Engine::Answering;
-
 // ---------------------------------------------------------------------------
 // Reasons
 // ---------------------------------------------------------------------------
@@ -112,30 +108,29 @@ pub(super) enum Reason {
 // Rules
 // ---------------------------------------------------------------------------
 
-/// What a scrape's `count` makes of the endpoints in `state`, given `facts`, and why.
-#[step]
-pub(super) fn step(state: Endpoints, count: Count, facts: Facts) -> (Endpoints, Reason) {
-    match state {
-        Uncounted | Serving => match (count, facts) {
-            (Zero, Facts { engine: Answering }) => (Busy, Reason::EngineAnswers),
-            (Zero, _) => (Doubted, Reason::FirstZero),
-            (Count::Some, _) => (Serving, Reason::Counted),
-            (Missing, _) => (Uncounted, Reason::NoCount),
-        },
+machine! {
+    /// What a scrape's `count` makes of the endpoints in `state`, given `facts`, and why.
+    pub(super) fn step(Endpoints, Count, Facts) -> Reason;
 
-        // One more zero is enough: zeros while busy count too.
-        Doubted | Busy | Recovering => match (count, facts) {
-            (Zero, Facts { engine: Answering }) => (Busy, Reason::EngineAnswers),
-            (Zero, _) => (Down, Reason::ZeroAgain),
-            (Count::Some, _) => (Serving, Reason::Counted),
-            (Missing, _) => (Uncounted, Reason::NoCount),
-        },
+    state Uncounted | Serving:
+        on Zero:
+            engine Answering    => Busy, EngineAnswers
+            otherwise           => Doubted, FirstZero
+        on Some                 => Serving, Counted
+        on Missing              => Uncounted, NoCount
 
-        Down => match (count, facts) {
-            (Zero, Facts { engine: Answering }) => (Busy, Reason::EngineAnswers),
-            (Zero, _) => (Down, Reason::ZeroAgain),
-            (Count::Some, _) => (Recovering, Reason::FirstCount),
-            (Missing, _) => (Uncounted, Reason::NoCount),
-        },
-    }
+    // One more zero is enough: zeros while busy count too.
+    state Doubted | Busy | Recovering:
+        on Zero:
+            engine Answering    => Busy, EngineAnswers
+            otherwise           => Down, ZeroAgain
+        on Some                 => Serving, Counted
+        on Missing              => Uncounted, NoCount
+
+    state Down:
+        on Zero:
+            engine Answering    => Busy, EngineAnswers
+            otherwise           => stay, ZeroAgain
+        on Some                 => Recovering, FirstCount
+        on Missing              => Uncounted, NoCount
 }
