@@ -6,40 +6,27 @@ use uuid::Uuid;
 use super::{
     History, Key, OptIn, Sign, name,
     run::{self, untaken},
-    token,
+    token::{self, Digest, Expiry, Pin, Retry},
 };
-use crate::store::{Inner, Issued, NewSiteToken, Pin, Renewal, Renewed, SeedRecord, Seeded, StoreError, TokenRow};
+use crate::store::{self, Inner, Issued, NewSiteToken, Renewal, Renewed, SeedRecord, Seeded, StoreError, TokenRow};
 
 impl Inner {
     /// Mint a token.
     pub(in crate::store) fn mint(&mut self, mut new: NewSiteToken, now: OffsetDateTime) -> Result<Uuid, StoreError> {
         let token_id = *new.token_id.get_or_insert_with(Uuid::new_v4);
         let row = self.tokens.get(&token_id);
+        let in_use = self.by_digest.contains_key(&new.token_sha256);
+        let same = row.is_some_and(|row| row.token == new);
+        let ahead = new.expires_at > now;
         let outstanding = self
             .tokens
             .values()
             .any(|other| other.token.site_name == new.site_name && state(Some(other), now) == token::Token::Live);
         let facts = token::Facts {
-            pin: if outstanding {
-                token::Pin::Outstanding
-            } else {
-                token::Pin::Clear
-            },
-            digest: if self.by_digest.contains_key(&new.token_sha256) {
-                token::Digest::InUse
-            } else {
-                token::Digest::Unused
-            },
-            expiry: if new.expires_at > now {
-                token::Expiry::Ahead
-            } else {
-                token::Expiry::Behind
-            },
-            retry: if row.is_some_and(|row| row.token == new) {
-                token::Retry::Same
-            } else {
-                token::Retry::Changed
-            },
+            pin: if outstanding { Pin::Outstanding } else { Pin::Clear },
+            digest: if in_use { Digest::InUse } else { Digest::Unused },
+            expiry: if ahead { Expiry::Ahead } else { Expiry::Behind },
+            retry: if same { Retry::Same } else { Retry::Changed },
             ..token_facts(self.name(&new.site_name), opt_in(new.allow_deleted_name))
         };
 
@@ -62,13 +49,13 @@ impl Inner {
         sign: F,
     ) -> Result<(Uuid, Issued), StoreError>
     where
-        F: FnOnce(&Pin) -> Result<Issued, StoreError>,
+        F: FnOnce(&store::Pin) -> Result<Issued, StoreError>,
     {
         let token_id = self.by_digest.get(token_sha256).copied().unwrap_or_default();
         let row = self.tokens.get(&token_id);
         let token = state(row, now);
         let opt_in = opt_in(row.is_some_and(|row| row.token.allow_deleted_name));
-        let pin = row.map(|row| Pin {
+        let pin = row.map(|row| store::Pin {
             site_name: row.token.site_name.clone(),
             public_key_sha256: row.token.public_key_sha256.clone(),
         });
@@ -216,11 +203,8 @@ impl Inner {
 
     /// Whether a key was enrolled before.
     fn history(&self, key: Key) -> History {
-        if self.enrolled_keys.contains(&key) {
-            History::Enrolled
-        } else {
-            History::New
-        }
+        let enrolled = self.enrolled_keys.contains(&key);
+        if enrolled { History::Enrolled } else { History::New }
     }
 }
 
@@ -233,7 +217,8 @@ fn state(row: Option<&TokenRow>, now: OffsetDateTime) -> token::Token {
         return token::Token::Spent(by);
     }
 
-    if row.token.expires_at > now {
+    let live = row.token.expires_at > now;
+    if live {
         token::Token::Live
     } else {
         token::Token::Expired
@@ -245,10 +230,10 @@ fn token_facts(name: name::Name, opt_in: OptIn) -> token::Facts {
     token::Facts {
         name,
         opt_in,
-        pin: token::Pin::Clear,
-        digest: token::Digest::Unused,
-        expiry: token::Expiry::Ahead,
-        retry: token::Retry::Changed,
+        pin: Pin::Clear,
+        digest: Digest::Unused,
+        expiry: Expiry::Ahead,
+        retry: Retry::Changed,
         sign: Sign::Failed,
         history: History::New,
     }

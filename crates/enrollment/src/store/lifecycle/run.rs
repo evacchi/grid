@@ -10,10 +10,16 @@
 //! The first step assumes signing fails. Any answer but `SignFailed` settles the
 //! request without a certificate, so the rules alone say when one is signed.
 
+use std::cmp::Ordering;
+
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::{History, Key, OptIn, Sign, name, token::Token};
+use super::{
+    History, Key, OptIn, Sign,
+    name::{self, AsksFor, ConnectsWith, Leaf, SeedAge, SeedKey},
+    token::Token,
+};
 use crate::store::{
     EnrollmentRecord, Held, Issued, Refusal, RenewAction, Renewal, Renewed, SeedRecord, Seeded, StoreError,
     renewal::RECORD_SKEW,
@@ -180,11 +186,11 @@ pub(super) fn name_facts() -> name::Facts {
         opt_in: OptIn::Refuses,
         sign: Sign::Failed,
         history: History::New,
-        connects_with: name::ConnectsWith::Stray,
-        asks_for: name::AsksFor::Other,
-        leaf: name::Leaf::Within,
-        seed_age: name::SeedAge::Newer,
-        seed_key: name::SeedKey::Unknown,
+        connects_with: ConnectsWith::Stray,
+        asks_for: AsksFor::Other,
+        leaf: Leaf::Within,
+        seed_age: SeedAge::Newer,
+        seed_key: SeedKey::Unknown,
     }
 }
 
@@ -204,34 +210,23 @@ fn renew_facts(before: &name::Name, (presented, requested): (Key, Key), not_befo
         return name_facts();
     };
 
-    let connects_with = if presented == record.current {
-        name::ConnectsWith::Current
-    } else if Some(presented) == record.previous {
-        name::ConnectsWith::Previous
-    } else {
-        name::ConnectsWith::Stray
-    };
-    let asks_for = if requested == presented {
-        name::AsksFor::SameKey
-    } else if requested == record.current {
-        name::AsksFor::Current
-    } else if Some(requested) == record.previous {
-        name::AsksFor::Previous
-    } else {
-        name::AsksFor::Other
-    };
-    let leaf = if not_before.saturating_add(RECORD_SKEW) < record.epoch_at {
-        name::Leaf::BeforeEpoch
-    } else if not_before > record.recorded_at.saturating_add(RECORD_SKEW) {
-        name::Leaf::AfterRecord
-    } else {
-        name::Leaf::Within
-    };
-
     name::Facts {
-        connects_with,
-        asks_for,
-        leaf,
+        connects_with: match presented {
+            key if key == record.current => ConnectsWith::Current,
+            key if Some(key) == record.previous => ConnectsWith::Previous,
+            _ => ConnectsWith::Stray,
+        },
+        asks_for: match requested {
+            key if key == presented => AsksFor::SameKey,
+            key if key == record.current => AsksFor::Current,
+            key if Some(key) == record.previous => AsksFor::Previous,
+            _ => AsksFor::Other,
+        },
+        leaf: match not_before {
+            from if from.saturating_add(RECORD_SKEW) < record.epoch_at => Leaf::BeforeEpoch,
+            from if from > record.recorded_at.saturating_add(RECORD_SKEW) => Leaf::AfterRecord,
+            _ => Leaf::Within,
+        },
         ..name_facts()
     }
 }
@@ -241,18 +236,16 @@ fn seed_facts(before: &name::Name, (key, generation): (Key, u64)) -> name::Facts
     let Some(record) = before.record() else {
         return name_facts();
     };
+    let known = key == record.current || Some(key) == record.previous;
 
     name::Facts {
-        seed_age: match record.generation {
-            Some(applied) if applied > generation => name::SeedAge::Older,
-            Some(applied) if applied == generation => name::SeedAge::Same,
-            _ => name::SeedAge::Newer,
+        // A record that applied no seed orders before every generation.
+        seed_age: match record.generation.cmp(&Some(generation)) {
+            Ordering::Greater => SeedAge::Older,
+            Ordering::Equal => SeedAge::Same,
+            Ordering::Less => SeedAge::Newer,
         },
-        seed_key: if key == record.current || Some(key) == record.previous {
-            name::SeedKey::Known
-        } else {
-            name::SeedKey::Unknown
-        },
+        seed_key: if known { SeedKey::Known } else { SeedKey::Unknown },
         ..name_facts()
     }
 }
