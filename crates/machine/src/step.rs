@@ -108,6 +108,12 @@ pub(crate) fn expand(function: &ItemFn) -> syn::Result<TokenStream> {
         }
     });
     let table = table(vis, &reason_type, &walker.rows, &walker.edges);
+    let named = facts_type(function).map(|facts| {
+        quote! {
+            /// The facts derive `Facts`: each field is named after its type.
+            const _: () = <#facts>::NAMED_BY_TYPE;
+        }
+    });
 
     Ok(quote! {
         #[deny(unreachable_patterns)]
@@ -128,6 +134,7 @@ pub(crate) fn expand(function: &ItemFn) -> syn::Result<TokenStream> {
         }
 
         #reject
+        #named
         #table
     })
 }
@@ -154,6 +161,15 @@ fn params(function: &ItemFn) -> syn::Result<Vec<Ident>> {
             Ok(ident.ident.clone())
         })
         .collect()
+}
+
+/// The type of the facts parameter, when the step takes one.
+fn facts_type(function: &ItemFn) -> Option<&Type> {
+    let FnArg::Typed(facts) = function.sig.inputs.iter().nth(2)? else {
+        return None;
+    };
+
+    Some(facts.ty.as_ref())
 }
 
 /// `Reason` in `Option<Transition<State, Reason>>`.

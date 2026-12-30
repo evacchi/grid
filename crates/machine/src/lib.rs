@@ -14,7 +14,8 @@
 //! }
 //! ```
 //!
-//! Facts are enums, so rustc checks every combination is covered, and the
+//! Facts are enums in a struct that derives `Facts`, which names each field
+//! after its type: `lock: Lock`. So rustc checks every combination is covered, and the
 //! macro denies `unreachable_patterns`, so a shadowed arm does not compile.
 //! The macro refuses guards, which hide coverage, and any call but `to`,
 //! `reject` and `binding.reason()`, which keeps the step pure.
@@ -29,7 +30,7 @@
 //!
 //! ```
 //! mod door {
-//!     use machine::{Reason, step};
+//!     use machine::{Facts, Reason, step};
 //!
 //!     #[derive(Clone, Copy, Debug, PartialEq)]
 //!     pub enum Door {
@@ -49,7 +50,7 @@
 //!         Unlocked,
 //!     }
 //!
-//!     #[derive(Clone, Copy, Debug)]
+//!     #[derive(Clone, Copy, Debug, Facts)]
 //!     pub struct Facts {
 //!         pub lock: Lock,
 //!     }
@@ -192,6 +193,8 @@
 //! assert!(step(&rotated, Event::Enroll(3)).is_none());
 //! ```
 
+/// `#[derive(Facts)]`.
+mod facts;
 /// `#[derive(Reason)]`.
 mod reason;
 /// `#[step]`.
@@ -210,6 +213,17 @@ pub fn step(attr: TokenStream, item: TokenStream) -> TokenStream {
 
     let function = syn::parse_macro_input!(item as syn::ItemFn);
     step::expand(&function)
+        .unwrap_or_else(|error| error.to_compile_error())
+        .into()
+}
+
+/// Require every field of a step's facts to be named after its type, e.g. `asks_for: AsksFor`.
+///
+/// A fact's type then identifies its field. `#[step]` refuses facts that do not derive this.
+#[proc_macro_derive(Facts)]
+pub fn derive_facts(input: TokenStream) -> TokenStream {
+    let input = syn::parse_macro_input!(input as syn::DeriveInput);
+    facts::expand(&input)
         .unwrap_or_else(|error| error.to_compile_error())
         .into()
 }
