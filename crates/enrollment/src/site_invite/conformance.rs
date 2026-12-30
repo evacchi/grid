@@ -11,7 +11,11 @@ use kube::{Api, runtime::controller::Action};
 use site_invite_api::SiteInvite;
 use status_harness::{FakeApi, Observed, invariants};
 
-use super::{Context, reconcile};
+use super::{
+    Context, InviteState, MintRefusal,
+    lifecycle::{Event, Facts, Lifetime, TokenRow, TokenSecret, step},
+    reconcile,
+};
 use crate::{AppState, GridAdmins, SharedCa, auth::digest, authz::Authorizer, store::Store};
 
 /// The namespace invite Secrets land in.
@@ -231,12 +235,15 @@ fn writes_minting(write: &status_harness::Write) -> bool {
         .is_some_and(|conditions| conditions.iter().any(|condition| condition["reason"] == "Minting"))
 }
 
+/// The other token's identifier.
+const PINNED: uuid::Uuid = uuid::Uuid::from_u128(1);
+
 /// Mint another live token pinning `site-d`, so the invite's own mint is refused.
 async fn pin_site_d(ctx: &Context) {
     ctx.state
         .store
         .mint_site_token(crate::store::NewSiteToken {
-            token_id: None,
+            token_id: Some(PINNED),
             token_sha256: "1".repeat(64),
             public_key_sha256: None,
             site_name: "site-d".to_owned(),
@@ -290,4 +297,256 @@ async fn a_redeemed_invite_is_terminal_and_writes_nothing_more() {
     let written = api.writes().len();
     drop(rounds(&api, &ctx, 3).await);
     assert_eq!(api.writes().len(), written, "a redeemed invite is not reconciled again");
+}
+
+/// Move the checkpoint Secret's expiry into the past.
+fn lapse(api: &FakeApi) {
+    api.edit(SECRET, false, |secret| {
+        secret["metadata"]["annotations"][super::EXPIRES_AT] = "2020-01-01T00:00:00Z".into();
+    });
+}
+
+/// Revoke the invite's token in the store, as a grid-admin would.
+async fn revoke(api: &FakeApi, ctx: &Context) {
+    let id = api.observe(PATH).expect("invite stored").field("tokenId").to_owned();
+    ctx.state
+        .store
+        .revoke_site_token(uuid::Uuid::parse_str(&id).expect("token id"))
+        .await
+        .expect("token revokes");
+}
+
+/// The conditions of an invite whose token can no longer be presented, `issued` naming why.
+fn retired(reason: &'static str, issued: &'static str) -> [(&'static str, &'static str, &'static str); 7] {
+    [
+        ("Minted", "True", "Minted"),
+        ("Redeemed", "False", reason),
+        ("Issued", "False", issued),
+        ("Available", "False", reason),
+        ("Progressing", "False", "AsExpected"),
+        ("Degraded", "False", "AsExpected"),
+        ("Ready", "False", reason),
+    ]
+}
+
+/// The next round reads `expected`, drops the Secret, and is the last to write.
+async fn retires(api: &FakeApi, ctx: &Arc<Context>, expected: &[(&'static str, &'static str, &'static str)]) {
+    let after = rounds(api, ctx, 1).await;
+    status_harness::diff::status_matches(after.first().expect("one round"), expected).expect("a retired invite");
+    assert!(api.get(SECRET).is_none(), "a retired invite drops its token Secret");
+
+    let written = api.writes().len();
+    drop(rounds(api, ctx, 2).await);
+    assert_eq!(api.writes().len(), written, "a retired invite is not reconciled again");
+}
+
+#[tokio::test]
+async fn an_expired_invite_is_terminal_and_revokes_its_token() {
+    let (api, ctx) = seeded();
+    drop(rounds(&api, &ctx, 2).await);
+    let id = api.observe(PATH).expect("invite stored").field("tokenId").to_owned();
+    lapse(&api);
+
+    retires(&api, &ctx, &retired("Expired", "Expired")).await;
+    let row = ctx
+        .state
+        .store
+        .redeemed_enrollment(uuid::Uuid::parse_str(&id).expect("token id"))
+        .await;
+    assert!(
+        matches!(row, Err(crate::StoreError::NotFound)),
+        "the store drops the expired token: {row:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_revoked_token_reads_revoked() {
+    let (api, ctx) = seeded();
+    drop(rounds(&api, &ctx, 2).await);
+    revoke(&api, &ctx).await;
+
+    retires(&api, &ctx, &retired("Revoked", "InviteRevoked")).await;
+}
+
+#[tokio::test]
+async fn a_revoked_token_past_its_expiry_reads_expired() {
+    let (api, ctx) = seeded();
+    drop(rounds(&api, &ctx, 2).await);
+    revoke(&api, &ctx).await;
+    lapse(&api);
+
+    retires(&api, &ctx, &retired("Expired", "Expired")).await;
+}
+
+#[tokio::test]
+async fn a_deleted_secret_revokes_the_token() {
+    let (api, ctx) = seeded();
+    drop(rounds(&api, &ctx, 2).await);
+    api.remove(SECRET);
+
+    retires(&api, &ctx, &retired("Revoked", "InviteRevoked")).await;
+    pin_site_d(&ctx).await;
+}
+
+#[tokio::test]
+async fn an_invite_restarted_before_its_mint_mints() {
+    let (api, ctx) = seeded();
+    pin_site_d(&ctx).await;
+    let _requeue = round(&api, &ctx).await;
+    let invite: SiteInvite = serde_json::from_value(api.get(PATH).expect("invite stored")).expect("invite parses");
+    let refused = reconcile(Arc::new(invite), Arc::clone(&ctx)).await;
+    assert!(refused.is_err(), "the name is pinned by another token");
+
+    ctx.state
+        .store
+        .revoke_site_token(PINNED)
+        .await
+        .expect("the other token revokes");
+    let after = rounds(&api, &ctx, 1).await;
+    let ready = after
+        .first()
+        .and_then(|observed| observed.condition("Ready"))
+        .expect("Ready");
+    assert_eq!(
+        ready["reason"], "Ready",
+        "a missing row reads as not minted, not revoked"
+    );
+}
+
+/// Every state, row, lifetime and Secret a reconcile can find, with and without a rival token:
+/// the conditions it writes are those of the state the rules name.
+#[tokio::test]
+async fn every_reconcile_agrees_with_the_rules() {
+    let mut cases = 0_u32;
+    for state in [None, Some(InviteState::Pending), Some(InviteState::Ready)] {
+        for token_row in [TokenRow::Missing, TokenRow::Unspent, TokenRow::Spent] {
+            for lifetime in [Lifetime::Running, Lifetime::Over] {
+                for token_secret in [TokenSecret::Held, TokenSecret::Gone] {
+                    for rival in [false, true] {
+                        // A rival cannot mint beside the invite's own row, and an invite with no
+                        // status gets a new Secret when it has none.
+                        let impossible = (rival && token_row != TokenRow::Missing)
+                            || (state.is_none() && token_secret == TokenSecret::Gone);
+                        if impossible {
+                            continue;
+                        }
+
+                        let facts = Facts {
+                            token_row,
+                            lifetime,
+                            token_secret,
+                        };
+                        let (api, ctx) = found(state, facts, rival).await;
+                        let invite: SiteInvite =
+                            serde_json::from_value(api.get(PATH).expect("invite stored")).expect("invite parses");
+                        let result = reconcile(Arc::new(invite), Arc::clone(&ctx)).await;
+
+                        let wanted = ruled(state.unwrap_or(InviteState::Pending), facts, rival);
+                        let case = format!("{state:?}, {facts:?}, rival {rival}: {wanted:?}");
+                        let rows: Vec<_> = wanted
+                            .facts()
+                            .into_iter()
+                            .chain(wanted.rest())
+                            .map(|(type_, status, reason, _message)| (type_, status, reason))
+                            .collect();
+                        let observed = api.observe(PATH).expect("invite stored");
+                        status_harness::diff::status_matches(&observed, &rows).expect(&case);
+                        assert_eq!(
+                            result.is_err(),
+                            matches!(wanted, InviteState::Refused(..)),
+                            "only a refusal is an error: {case}"
+                        );
+                        let retired = !matches!(wanted, InviteState::Ready | InviteState::Refused(..));
+                        assert_eq!(
+                            api.get(SECRET).is_none(),
+                            retired,
+                            "a retired invite drops its Secret: {case}"
+                        );
+                        cases = cases.saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(cases, 40, "every possible combination ran");
+}
+
+/// A service holding an invite in `state`, `None` for no status yet, under `facts`.
+async fn found(state: Option<InviteState>, facts: Facts, rival: bool) -> (FakeApi, Arc<Context>) {
+    let (api, ctx) = seeded();
+    drop(rounds(&api, &ctx, 2).await);
+    match facts.token_row {
+        TokenRow::Missing => revoke(&api, &ctx).await,
+        TokenRow::Unspent => {},
+        TokenRow::Spent => redeem(&api, &ctx).await,
+    }
+    if rival {
+        pin_site_d(&ctx).await;
+    }
+    if facts.lifetime == Lifetime::Over {
+        lapse(&api);
+        api.edit(PATH, false, |invite| {
+            invite["status"]["expiresAt"] = "2020-01-01T00:00:00Z".into();
+        });
+    }
+    if facts.token_secret == TokenSecret::Gone {
+        api.remove(SECRET);
+    }
+    api.edit(PATH, false, |invite| match state {
+        None => drop(invite.as_object_mut().expect("an object").remove("status")),
+        Some(InviteState::Ready) => {},
+        Some(_) => {
+            let conditions = invite["status"]["conditions"].as_array_mut().expect("conditions");
+            let ready = conditions
+                .iter_mut()
+                .find(|condition| condition["type"] == "Ready")
+                .expect("Ready");
+            ready["status"] = "False".into();
+            ready["reason"] = "Pending".into();
+        },
+    });
+    (api, ctx)
+}
+
+/// Where the rules take an invite in one reconcile, through its mint when it reaches one.
+fn ruled(state: InviteState, facts: Facts, rival: bool) -> InviteState {
+    let (read, _reason) = step(state, Event::Reconcile, facts).expect("an open invite reconciles");
+    if !matches!(read, InviteState::Pending | InviteState::Ready) {
+        return read;
+    }
+    let outcome = if rival {
+        Event::MintRefused(MintRefusal {
+            reason: "TokenOutstanding",
+            message: "",
+        })
+    } else {
+        Event::Minted
+    };
+
+    let (after, _why) = step(read, outcome, facts).expect("a mint has an outcome");
+    after
+}
+
+#[test]
+fn a_retired_invite_takes_no_event() {
+    let facts = Facts {
+        token_row: TokenRow::Unspent,
+        lifetime: Lifetime::Running,
+        token_secret: TokenSecret::Held,
+    };
+    for state in [InviteState::Expired, InviteState::Redeemed, InviteState::Revoked] {
+        for event in [
+            Event::Reconcile,
+            Event::Minted,
+            Event::MintRefused(MintRefusal {
+                reason: "NameTaken",
+                message: "",
+            }),
+        ] {
+            assert!(
+                step(state, event, facts).is_none(),
+                "{state:?} is terminal for {event:?}"
+            );
+        }
+    }
 }

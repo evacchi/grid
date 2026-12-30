@@ -13,7 +13,12 @@ use site_invite_api::{SiteInvite, SiteInviteStatus};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use uuid::Uuid;
 
+use self::lifecycle::{Event, Facts, Lifetime, TokenRow, TokenSecret};
 use crate::{AppState, NewSiteToken, auth::digest};
+
+#[cfg(test)]
+mod conformance;
+mod lifecycle;
 
 /// Finalizer that keeps revocation ahead of deletion.
 const FINALIZER: &str = "grid.praxis.fast/siteinvite";
@@ -50,9 +55,9 @@ struct TokenCheckpoint {
 }
 
 /// Invite lifecycle condition state.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum InviteState {
-    /// Token checkpoint is durable before the token is minted.
+    /// Token is not minted yet; its checkpoint is durable before it is.
     Pending,
     /// Token remains usable.
     Ready,
@@ -63,7 +68,16 @@ enum InviteState {
     /// Token was removed before redemption.
     Revoked,
     /// The signer refused to mint: `NameTaken`, `TokenOutstanding` or `NameDeleted`.
-    Refused(&'static str, &'static str),
+    Refused(MintRefusal),
+}
+
+/// What the invite's conditions say of a refused mint.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct MintRefusal {
+    /// The condition reason.
+    reason: &'static str,
+    /// The condition message.
+    message: &'static str,
 }
 
 /// One condition as `(type, status, reason, message)`.
@@ -81,7 +95,7 @@ impl InviteState {
                 ("Issued", "False", "AwaitingRequest", "No enrollment request yet"),
                 ("Available", "False", "Minting", "Invite token mint is pending"),
             ],
-            Self::Refused(reason, message) => [
+            Self::Refused(MintRefusal { reason, message }) => [
                 ("Minted", "False", reason, message),
                 ("Redeemed", "False", "AwaitingRequest", "Invite token was not minted"),
                 ("Issued", "False", "AwaitingRequest", "No enrollment request yet"),
@@ -126,7 +140,7 @@ impl InviteState {
         };
         let ready = match self {
             Self::Pending => ("Ready", "False", "Pending", "Invite token mint is pending"),
-            Self::Refused(_, message) => ("Ready", "False", "Pending", message),
+            Self::Refused(MintRefusal { message, .. }) => ("Ready", "False", "Pending", message),
             Self::Ready => ("Ready", "True", "Ready", "Invite token is ready"),
             Self::Expired => ("Ready", "False", "Expired", "Invite token expired"),
             Self::Redeemed => ("Ready", "False", "Redeemed", "Invite token was redeemed"),
@@ -135,18 +149,21 @@ impl InviteState {
         [progressing, ("Degraded", "False", "AsExpected", ""), ready]
     }
 
-    /// The state for a signer refusal at mint, `None` for any other failure.
-    const fn refused(error: &crate::StoreError) -> Option<Self> {
+    /// The event for a signer refusal at mint, `None` for any other failure.
+    const fn refused(error: &crate::StoreError) -> Option<Event> {
         match error {
-            crate::StoreError::NameTaken => Some(Self::Refused("NameTaken", "Another member already holds this name")),
-            crate::StoreError::TokenOutstanding => Some(Self::Refused(
-                "TokenOutstanding",
-                "A live invite token already pins this site name",
-            )),
-            crate::StoreError::NameDeleted => Some(Self::Refused(
-                "NameDeleted",
-                "This name's enrollment was deleted; set allowDeletedName to reuse it",
-            )),
+            crate::StoreError::NameTaken => Some(Event::MintRefused(MintRefusal {
+                reason: "NameTaken",
+                message: "Another member already holds this name",
+            })),
+            crate::StoreError::TokenOutstanding => Some(Event::MintRefused(MintRefusal {
+                reason: "TokenOutstanding",
+                message: "A live invite token already pins this site name",
+            })),
+            crate::StoreError::NameDeleted => Some(Event::MintRefused(MintRefusal {
+                reason: "NameDeleted",
+                message: "This name's enrollment was deleted; set allowDeletedName to reuse it",
+            })),
             crate::StoreError::NotFound
             | crate::StoreError::KeyReused
             | crate::StoreError::KeyMismatch
@@ -155,16 +172,6 @@ impl InviteState {
             | crate::StoreError::Backend(_) => None,
         }
     }
-}
-
-/// State of the token row relative to the invite.
-enum TokenPhase {
-    /// Token may be redeemed.
-    Outstanding,
-    /// Token was spent by this enrollment.
-    Redeemed(Uuid),
-    /// A previously recorded token row no longer exists.
-    Revoked,
 }
 
 /// A reconciliation failure with its source.
@@ -232,47 +239,87 @@ async fn reconcile(invite: Arc<SiteInvite>, ctx: Arc<Context>) -> Result<Action,
     Ok(Action::requeue(REQUEUE))
 }
 
-/// Create or recover an invite token and publish its public status.
+/// Read what the rules need, ask them, and carry out the state they name.
 async fn apply_invite(invite: &SiteInvite, ctx: &Context) -> Result<Action, ReconcileError> {
+    let state = invite_state(invite);
+    if matches!(
+        state,
+        InviteState::Expired | InviteState::Redeemed | InviteState::Revoked
+    ) {
+        return Ok(Action::await_change());
+    }
+
     let namespace = &ctx.namespace;
     let secret_name = format!("grid-invite-{}", invite.name_any());
     let secrets = Api::<Secret>::namespaced(ctx.client.clone(), namespace);
-    if invite.status.as_ref().is_some_and(|status| {
-        status.conditions.iter().any(|condition| {
-            // Ready read True Redeemed before it mirrored Available, so any status counts.
-            condition.type_ == "Ready" && ["Expired", "Redeemed", "Revoked"].contains(&condition.reason.as_str())
-        })
-    }) {
-        return Ok(Action::await_change());
-    }
     let checkpoint = Box::pin(read_invite_checkpoint(invite, &secrets, namespace, &secret_name)).await?;
-    match Box::pin(token_phase(invite, ctx, checkpoint.token_id)).await? {
-        TokenPhase::Outstanding => {
-            if checkpoint.expires_at <= OffsetDateTime::now_utc() {
-                return Box::pin(expire_invite(invite, ctx, &secrets, &secret_name, checkpoint)).await;
-            }
-            if checkpoint.token_sha256.is_none() {
-                match Box::pin(ctx.state.store.revoke_site_token(checkpoint.token_id)).await {
-                    Ok(()) | Err(crate::StoreError::NotFound) => {},
-                    Err(error) => return Err(error.into()),
-                }
-                return Box::pin(revoke_invite(invite, ctx, &secret_name, checkpoint)).await;
-            }
+    let (token_row, enrollment_id) = Box::pin(token_row(ctx, checkpoint.token_id)).await?;
+    let facts = invite_facts(&checkpoint, token_row);
+
+    let Some((next, reason)) = lifecycle::step(state, Event::Reconcile, facts) else {
+        return Ok(Action::await_change());
+    };
+    tracing::debug!(
+        invite = %invite.name_any(),
+        state = ?next,
+        ?reason,
+        "invite reconciled"
+    );
+
+    match next {
+        InviteState::Pending | InviteState::Ready | InviteState::Refused(..) => {
+            Box::pin(activate_invite(invite, ctx, &secret_name, checkpoint, (next, facts))).await
         },
-        TokenPhase::Redeemed(enrollment_id) => {
-            return Box::pin(redeem_invite(invite, ctx, &secret_name, checkpoint, enrollment_id)).await;
-        },
-        TokenPhase::Revoked => {
-            if checkpoint.expires_at <= OffsetDateTime::now_utc() {
-                return Box::pin(expire_invite(invite, ctx, &secrets, &secret_name, checkpoint)).await;
-            }
-            return Box::pin(revoke_invite(invite, ctx, &secret_name, checkpoint)).await;
+        InviteState::Expired | InviteState::Redeemed | InviteState::Revoked => {
+            Box::pin(retire_invite(
+                invite,
+                ctx,
+                &secret_name,
+                checkpoint,
+                (next, enrollment_id),
+            ))
+            .await
         },
     }
-    if checkpoint.expires_at <= OffsetDateTime::now_utc() {
-        return Box::pin(expire_invite(invite, ctx, &secrets, &secret_name, checkpoint)).await;
+}
+
+/// The state the invite's status holds; a refused invite reads `Pending`, since both retry the mint.
+fn invite_state(invite: &SiteInvite) -> InviteState {
+    let Some(status) = invite.status.as_ref() else {
+        return InviteState::Pending;
+    };
+    let ready = status.conditions.iter().find(|condition| condition.type_ == "Ready");
+    // Ready read True Redeemed before it mirrored Available, so any status counts.
+    match ready.map(|condition| condition.reason.as_str()) {
+        Some("Expired") => return InviteState::Expired,
+        Some("Redeemed") => return InviteState::Redeemed,
+        Some("Revoked") => return InviteState::Revoked,
+        _ => {},
     }
-    Box::pin(activate_invite(invite, ctx, namespace, &secret_name, checkpoint)).await
+
+    let pending = ready.is_some_and(|condition| condition.status == "False" && condition.reason == "Pending");
+    if pending || status.token_id.is_none() {
+        return InviteState::Pending;
+    }
+
+    InviteState::Ready
+}
+
+/// What the rules read from the checkpoint and the store.
+fn invite_facts(checkpoint: &TokenCheckpoint, token_row: TokenRow) -> Facts {
+    Facts {
+        token_row,
+        lifetime: if checkpoint.expires_at <= OffsetDateTime::now_utc() {
+            Lifetime::Over
+        } else {
+            Lifetime::Running
+        },
+        token_secret: if checkpoint.token_sha256.is_some() {
+            TokenSecret::Held
+        } else {
+            TokenSecret::Gone
+        },
+    }
 }
 
 /// Recover the token checkpoint without holding a Kubernetes object across awaits.
@@ -321,57 +368,33 @@ fn checkpoint_from_status(status: &SiteInviteStatus) -> Result<TokenCheckpoint, 
     })
 }
 
-/// Distinguish usable, spent, and externally revoked tokens.
-async fn token_phase(invite: &SiteInvite, ctx: &Context, token_id: Uuid) -> Result<TokenPhase, ReconcileError> {
+/// The token's row in the store, with the enrollment that spent it.
+async fn token_row(ctx: &Context, token_id: Uuid) -> Result<(TokenRow, Option<Uuid>), ReconcileError> {
     match Box::pin(ctx.state.store.redeemed_enrollment(token_id)).await {
-        Ok(Some(enrollment_id)) => Ok(TokenPhase::Redeemed(enrollment_id)),
-        Ok(None) => Ok(TokenPhase::Outstanding),
-        Err(crate::StoreError::NotFound)
-            if invite
-                .status
-                .as_ref()
-                .and_then(|status| status.token_id.as_ref())
-                .is_none()
-                || invite.status.as_ref().is_some_and(|status| {
-                    status.conditions.iter().any(|condition| {
-                        condition.type_ == "Ready" && condition.status == "False" && condition.reason == "Pending"
-                    })
-                }) =>
-        {
-            Ok(TokenPhase::Outstanding)
-        },
-        Err(crate::StoreError::NotFound) => Ok(TokenPhase::Revoked),
+        Ok(Some(enrollment_id)) => Ok((TokenRow::Spent, Some(enrollment_id))),
+        Ok(None) => Ok((TokenRow::Unspent, None)),
+        Err(crate::StoreError::NotFound) => Ok((TokenRow::Missing, None)),
         Err(error) => Err(error.into()),
     }
 }
 
-/// Record an unexpired token and expose only its Secret reference.
+/// Mint an unexpired token and expose only its Secret reference.
+///
+/// The store answers a repeated mint of the same token as it did the first.
 async fn activate_invite(
     invite: &SiteInvite,
     ctx: &Context,
-    namespace: &str,
     secret_name: &str,
     checkpoint: TokenCheckpoint,
+    (state, facts): (InviteState, Facts),
 ) -> Result<Action, ReconcileError> {
     let uid = invite
         .uid()
         .ok_or_else(|| ReconcileError::Invalid("SiteInvite UID is missing".to_owned()))?;
-    let status = invite_status(
-        invite,
-        &checkpoint,
-        Some((namespace, secret_name)),
-        InviteState::Ready,
-        None,
-    )?;
-    let pending = invite_status(
-        invite,
-        &checkpoint,
-        Some((namespace, secret_name)),
-        InviteState::Pending,
-        None,
-    )?;
+    let secret = Some((ctx.namespace.as_str(), secret_name));
     // A refused mint holds Pending and a live token holds Ready, so neither rewrites Minting.
     if !holds_pending_or_ready(invite) {
+        let pending = invite_status(invite, &checkpoint, secret, InviteState::Pending, None)?;
         Box::pin(api_patch_status(&ctx.client, invite, pending)).await?;
     }
     let minted = Box::pin(ctx.state.store.mint_site_token(NewSiteToken {
@@ -389,15 +412,21 @@ async fn activate_invite(
         allow_deleted_name: invite.spec.allow_deleted_name,
     }))
     .await;
-    if let Err(error) = minted {
-        if let Some(refused) = InviteState::refused(&error) {
-            let refusal = invite_status(invite, &checkpoint, Some((namespace, secret_name)), refused, None)?;
-            Box::pin(api_patch_status(&ctx.client, invite, refusal)).await?;
-        }
-        return Err(error.into());
+
+    let (event, outcome) = match minted {
+        Ok(_) => (Event::Minted, Ok(Action::requeue(REQUEUE))),
+        Err(error) => {
+            let Some(refused) = InviteState::refused(&error) else {
+                return Err(error.into());
+            };
+            (refused, Err(error.into()))
+        },
+    };
+    if let Some((next, _reason)) = lifecycle::step(state, event, facts) {
+        let status = invite_status(invite, &checkpoint, secret, next, None)?;
+        Box::pin(api_patch_status(&ctx.client, invite, status)).await?;
     }
-    Box::pin(api_patch_status(&ctx.client, invite, status)).await?;
-    Ok(Action::requeue(REQUEUE))
+    outcome
 }
 
 /// Whether the invite already reads `Ready` `False` `Pending`, checkpointed and not yet
@@ -411,50 +440,25 @@ fn holds_pending_or_ready(invite: &SiteInvite) -> bool {
     })
 }
 
-/// Remove an expired token Secret and update its condition.
-async fn expire_invite(
+/// Remove the token Secret, and the store's row unless an enrollment spent it, then record why.
+async fn retire_invite(
     invite: &SiteInvite,
     ctx: &Context,
-    secrets: &Api<Secret>,
     secret_name: &str,
     checkpoint: TokenCheckpoint,
+    (state, enrollment_id): (InviteState, Option<Uuid>),
 ) -> Result<Action, ReconcileError> {
-    Box::pin(delete_secret(secrets, secret_name)).await?;
-    match Box::pin(ctx.state.store.revoke_site_token(checkpoint.token_id)).await {
-        Ok(()) | Err(crate::StoreError::NotFound) => {},
-        Err(error) => return Err(error.into()),
+    let secrets = Api::<Secret>::namespaced(ctx.client.clone(), &ctx.namespace);
+    Box::pin(delete_secret(&secrets, secret_name)).await?;
+    if state != InviteState::Redeemed {
+        match Box::pin(ctx.state.store.revoke_site_token(checkpoint.token_id)).await {
+            Ok(()) | Err(crate::StoreError::NotFound) => {},
+            Err(error) => return Err(error.into()),
+        }
     }
-    let status = invite_status(invite, &checkpoint, None, InviteState::Expired, None)?;
-    Box::pin(api_patch_status(&ctx.client, invite, status)).await?;
-    Ok(Action::await_change())
-}
 
-/// Remove a spent token Secret and record the CSR name.
-async fn redeem_invite(
-    invite: &SiteInvite,
-    ctx: &Context,
-    secret_name: &str,
-    checkpoint: TokenCheckpoint,
-    enrollment_id: Uuid,
-) -> Result<Action, ReconcileError> {
-    let secrets = Api::<Secret>::namespaced(ctx.client.clone(), &ctx.namespace);
-    Box::pin(delete_secret(&secrets, secret_name)).await?;
-    let request_name = crate::record::record_name(&invite.spec.site_name, enrollment_id);
-    let status = invite_status(invite, &checkpoint, None, InviteState::Redeemed, Some(&request_name))?;
-    Box::pin(api_patch_status(&ctx.client, invite, status)).await?;
-    Ok(Action::await_change())
-}
-
-/// Remove a revoked token Secret and expose the revoked condition.
-async fn revoke_invite(
-    invite: &SiteInvite,
-    ctx: &Context,
-    secret_name: &str,
-    checkpoint: TokenCheckpoint,
-) -> Result<Action, ReconcileError> {
-    let secrets = Api::<Secret>::namespaced(ctx.client.clone(), &ctx.namespace);
-    Box::pin(delete_secret(&secrets, secret_name)).await?;
-    let status = invite_status(invite, &checkpoint, None, InviteState::Revoked, None)?;
+    let request_name = enrollment_id.map(|id| crate::record::record_name(&invite.spec.site_name, id));
+    let status = invite_status(invite, &checkpoint, None, state, request_name.as_deref())?;
     Box::pin(api_patch_status(&ctx.client, invite, status)).await?;
     Ok(Action::await_change())
 }
@@ -793,9 +797,6 @@ fn duration(raw: &str) -> Result<time::Duration, ReconcileError> {
     }
     Ok(time::Duration::nanoseconds(total_nanos))
 }
-
-#[cfg(test)]
-mod conformance;
 
 #[cfg(test)]
 mod tests {
