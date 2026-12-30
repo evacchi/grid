@@ -5,23 +5,21 @@ use uuid::Uuid;
 
 use super::{
     History, OptIn, Sign, name,
-    run::{self, Entry, Keys, Stored, untaken},
+    run::{self, Keys, Stored, untaken},
     token,
 };
 use crate::store::{Inner, Issued, NewSiteToken, Pin, Renewal, Renewed, SeedRecord, Seeded, StoreError, TokenRow};
 
 impl Inner {
     /// Mint a token.
-    pub(in crate::store) fn mint(&mut self, new: NewSiteToken, now: OffsetDateTime) -> Result<Uuid, StoreError> {
-        let token_id = new.token_id.unwrap_or_else(Uuid::new_v4);
+    pub(in crate::store) fn mint(&mut self, mut new: NewSiteToken, now: OffsetDateTime) -> Result<Uuid, StoreError> {
+        let token_id = *new.token_id.get_or_insert_with(Uuid::new_v4);
         let row = self.tokens.get(&token_id);
         let outstanding = self
             .tokens
             .values()
-            .any(|other| other.site_name == new.site_name && state(Some(other), now) == token::Token::Live);
+            .any(|other| other.token.site_name == new.site_name && state(Some(other), now) == token::Token::Live);
         let facts = token::Facts {
-            name: Keys::default().name(&self.stored(&new.site_name)),
-            opt_in: opt_in(new.allow_deleted_name),
             pin: if outstanding {
                 token::Pin::Outstanding
             } else {
@@ -37,13 +35,15 @@ impl Inner {
             } else {
                 token::Expiry::Behind
             },
-            retry: if row.is_some_and(|row| repeats(row, &new)) {
+            retry: if row.is_some_and(|row| row.token == new) {
                 token::Retry::Same
             } else {
                 token::Retry::Changed
             },
-            sign: Sign::Failed,
-            history: History::New,
+            ..token_facts(
+                Keys::default().name(&self.stored(&new.site_name)),
+                opt_in(new.allow_deleted_name),
+            )
         };
 
         let next = token::step(&state(row, now), token::Event::Mint, facts).ok_or_else(untaken)?;
@@ -70,10 +70,10 @@ impl Inner {
         let token_id = self.by_digest.get(token_sha256).copied().unwrap_or_default();
         let row = self.tokens.get(&token_id);
         let token = state(row, now);
-        let opt_in = opt_in(row.is_some_and(|row| row.allow_deleted_name));
+        let opt_in = opt_in(row.is_some_and(|row| row.token.allow_deleted_name));
         let pin = row.map(|row| Pin {
-            site_name: row.site_name.clone(),
-            public_key_sha256: row.public_key_sha256.clone(),
+            site_name: row.token.site_name.clone(),
+            public_key_sha256: row.token.public_key_sha256.clone(),
         });
         let before = pin.as_ref().map_or(Stored::Free, |pin| self.stored(&pin.site_name));
 
@@ -82,14 +82,9 @@ impl Inner {
         let id = Uuid::new_v4();
         let step = |signed, history| {
             let facts = token::Facts {
-                name,
-                opt_in,
-                pin: token::Pin::Clear,
-                digest: token::Digest::Unused,
-                expiry: token::Expiry::Ahead,
-                retry: token::Retry::Changed,
                 sign: signed,
                 history,
+                ..token_facts(name, opt_in)
             };
             token::step(&token, token::Event::Redeem(id), facts).ok_or_else(untaken)
         };
@@ -129,16 +124,7 @@ impl Inner {
 
     /// Revoke a token.
     pub(in crate::store) fn revoke(&mut self, token_id: Uuid, now: OffsetDateTime) -> Result<(), StoreError> {
-        let facts = token::Facts {
-            name: name::Name::Free,
-            opt_in: OptIn::Refuses,
-            pin: token::Pin::Clear,
-            digest: token::Digest::Unused,
-            expiry: token::Expiry::Ahead,
-            retry: token::Retry::Changed,
-            sign: Sign::Failed,
-            history: History::New,
-        };
+        let facts = token_facts(name::Name::Free, OptIn::Refuses);
         let token = state(self.tokens.get(&token_id), now);
         let next = token::step(&token, token::Event::Revoke, facts).ok_or_else(untaken)?;
 
@@ -190,35 +176,18 @@ impl Inner {
 
     /// Read a name.
     fn stored(&self, site_name: &str) -> Stored {
-        if let Some((held, reserved)) = self.issued_names.get(site_name) {
-            return Stored::Record(Entry {
-                held: held.clone(),
-                reserved: *reserved,
-                not_after: self.not_after.get(site_name).copied(),
-            });
-        }
-        if self.deleted_names.contains(site_name) {
-            return Stored::Deleted;
-        }
-
-        Stored::Free
+        self.names.get(site_name).cloned().unwrap_or(Stored::Free)
     }
 
     /// Write a name, and its current key to the enrolled history.
     fn put(&mut self, site_name: &str, name: Stored) {
-        self.issued_names.remove(site_name);
-        self.not_after.remove(site_name);
-        let entry = match name {
-            Stored::Free => return,
-            Stored::Deleted => return self.deleted_names.extend([site_name.to_owned()]),
-            Stored::Record(entry) => entry,
-        };
-
-        self.enrolled_keys.insert(entry.held.current_key.clone());
-        self.not_after
-            .extend(entry.not_after.map(|until| (site_name.to_owned(), until)));
-        self.issued_names
-            .insert(site_name.to_owned(), (entry.held, entry.reserved));
+        if let Stored::Record(entry) = &name {
+            self.enrolled_keys.insert(entry.held.current_key.clone());
+        }
+        // A free name has nothing to keep, and no rule frees a name that had a record.
+        if name != Stored::Free {
+            self.names.insert(site_name.to_owned(), name);
+        }
     }
 
     /// Write what a step changes in a held token: its removal or its spender.
@@ -237,7 +206,7 @@ impl Inner {
     /// Drop a token, as revoke does.
     fn forget(&mut self, token_id: Uuid) {
         if let Some(row) = self.tokens.remove(&token_id) {
-            self.by_digest.remove(&row.token_sha256);
+            self.by_digest.remove(&row.token.token_sha256);
         }
     }
 
@@ -247,13 +216,7 @@ impl Inner {
         self.tokens.insert(
             token_id,
             TokenRow {
-                token_sha256: new.token_sha256,
-                site_name: new.site_name,
-                grid_network_ref: new.grid_network_ref,
-                issued_by: new.issued_by,
-                public_key_sha256: new.public_key_sha256,
-                expires_at: new.expires_at,
-                allow_deleted_name: new.allow_deleted_name,
+                token: new,
                 redeemed_by: None,
             },
         );
@@ -278,22 +241,25 @@ fn state(row: Option<&TokenRow>, now: OffsetDateTime) -> token::Token {
         return token::Token::Spent(by);
     }
 
-    if row.expires_at > now {
+    if row.token.expires_at > now {
         token::Token::Live
     } else {
         token::Token::Expired
     }
 }
 
-/// Whether a mint repeats the token `row` holds.
-fn repeats(row: &TokenRow, new: &NewSiteToken) -> bool {
-    row.token_sha256 == new.token_sha256
-        && row.site_name == new.site_name
-        && row.grid_network_ref == new.grid_network_ref
-        && row.issued_by == new.issued_by
-        && row.public_key_sha256 == new.public_key_sha256
-        && row.expires_at == new.expires_at
-        && row.allow_deleted_name == new.allow_deleted_name
+/// Facts for an event that reads only these; an event sets the others its rules read.
+fn token_facts(name: name::Name, opt_in: OptIn) -> token::Facts {
+    token::Facts {
+        name,
+        opt_in,
+        pin: token::Pin::Clear,
+        digest: token::Digest::Unused,
+        expiry: token::Expiry::Ahead,
+        retry: token::Retry::Changed,
+        sign: Sign::Failed,
+        history: History::New,
+    }
 }
 
 /// The rules' reading of `allow_deleted_name`.

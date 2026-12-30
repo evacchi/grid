@@ -10,7 +10,11 @@ use sqlx::PgPool;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
-use super::{History, Key, OptIn, Sign, name, token};
+use super::{
+    History, Key, OptIn, Sign, name,
+    run::{Entry, Stored},
+    token,
+};
 use crate::store::{
     Inner, Issued, MemoryStore, NewSiteToken, Store, StoreError, TokenRow,
     renewal::{Held, RECORD_SKEW, Refusal, RenewAction, Renewal, SeedRecord, Seeded},
@@ -562,13 +566,11 @@ impl Case {
                 inner.tokens.insert(
                     id,
                     TokenRow {
-                        token_sha256: row.token_sha256.clone(),
-                        public_key_sha256: None,
-                        site_name: row.site_name.clone(),
-                        grid_network_ref: row.grid_network_ref.clone(),
-                        issued_by: row.issued_by.clone(),
-                        expires_at,
-                        allow_deleted_name: row.allow_deleted_name,
+                        token: NewSiteToken {
+                            token_id: Some(id),
+                            expires_at,
+                            ..row.clone()
+                        },
                         redeemed_by: by,
                     },
                 );
@@ -615,12 +617,12 @@ impl Case {
                 seed_generation: record.generation,
                 ..Held::new(record.id, current, previous, record.recorded_at)
             };
-            self.edit(|inner| {
-                inner.issued_names.insert(self.site.clone(), (held, reserved));
-                if let Some(until) = record.not_after {
-                    inner.not_after.insert(self.site.clone(), until);
-                }
-            });
+            let entry = Entry {
+                held,
+                reserved,
+                not_after: record.not_after,
+            };
+            self.edit(|inner| inner.names.extend([(self.site.clone(), Stored::Record(entry))]));
             return;
         };
 
@@ -648,7 +650,7 @@ impl Case {
     /// Record the name as deleted.
     async fn put_deleted(&self) {
         let Some(pool) = &self.pool else {
-            return self.edit(|inner| inner.deleted_names.extend([self.site.clone()]));
+            return self.edit(|inner| inner.names.extend([(self.site.clone(), Stored::Deleted)]));
         };
 
         sqlx::query("INSERT INTO deleted_site_names (site_name) VALUES ($1)")
@@ -739,7 +741,7 @@ impl Case {
     /// Whether the name is recorded as deleted.
     async fn is_deleted(&self) -> bool {
         let Some(pool) = &self.pool else {
-            return self.memory().snapshot().deleted_names.contains(&self.site);
+            return self.memory().snapshot().names.get(&self.site) == Some(&Stored::Deleted);
         };
 
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM deleted_site_names WHERE site_name = $1)")

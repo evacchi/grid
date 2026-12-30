@@ -75,13 +75,12 @@ where
 
     let unsigned = step(Sign::Failed, None)?;
     let after = keys.stored(unsigned.state)?;
-    if unsigned.reason != name::Reason::SignFailed {
-        return Ok(Ran {
-            after,
-            result: Err(refused(unsigned.reason)),
-        });
-    }
-    let issued = match sign() {
+    let answer = if unsigned.reason == name::Reason::SignFailed {
+        sign()
+    } else {
+        Err(refused(unsigned.reason))
+    };
+    let issued = match answer {
         Ok(issued) => issued,
         Err(error) => {
             return Ok(Ran {

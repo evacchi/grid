@@ -12,6 +12,8 @@ use std::{
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use self::lifecycle::run::Stored;
+
 mod lifecycle;
 #[cfg(test)]
 mod lifecycle_model;
@@ -68,7 +70,7 @@ pub enum StoreError {
 ///
 /// Only the token digest is held. The caller generates the token, keeps it to
 /// hand to the site, and passes its digest here.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewSiteToken {
     /// Identifier selected by a Kubernetes reconciler so it can persist the
     /// token Secret before recording the digest. Ordinary API mints leave this
@@ -376,17 +378,11 @@ struct Inner {
     /// unique constraint). Kept in step with `tokens` on mint and revoke.
     by_digest: HashMap<String, Uuid>,
 
-    /// Names already issued, to the record renewal reads and whether the name is reserved.
-    issued_names: HashMap<String, (Held, bool)>,
-
-    /// When the latest certificate issued for a name expires.
-    not_after: HashMap<String, OffsetDateTime>,
+    /// Every name with a record or a deleted one.
+    names: HashMap<String, Stored>,
 
     /// Every key ever enrolled, never removed.
     enrolled_keys: HashSet<String>,
-
-    /// Names whose enrollment was deleted.
-    deleted_names: HashSet<String>,
 
     /// The fingerprint of the grid CA these records belong to.
     ca_fingerprint: Option<String>,
@@ -395,20 +391,8 @@ struct Inner {
 /// One site token held in memory.
 #[derive(Debug, Clone)]
 struct TokenRow {
-    /// Lowercase hex SHA-256 of the token.
-    token_sha256: String,
-    /// Optional public key constraint carried by the token.
-    public_key_sha256: Option<String>,
-    /// The pinned name.
-    site_name: String,
-    /// The grid the token admits the site to.
-    grid_network_ref: String,
-    /// The operator that issued the token.
-    issued_by: String,
-    /// When the token stops being usable.
-    expires_at: OffsetDateTime,
-    /// Whether it may enroll a deleted name.
-    allow_deleted_name: bool,
+    /// The token as minted, with its identifier.
+    token: NewSiteToken,
     /// The enrollment that spent it, once redeemed.
     redeemed_by: Option<Uuid>,
 }
@@ -473,7 +457,7 @@ impl MemoryStore {
             .by_digest
             .get(token_sha256)
             .and_then(|id| inner.tokens.get(id))
-            .is_some_and(|row| row.redeemed_by.is_none() && row.expires_at > now))
+            .is_some_and(|row| row.redeemed_by.is_none() && row.token.expires_at > now))
     }
 
     /// Return the enrollment that spent this token, if any.
@@ -522,15 +506,17 @@ impl MemoryStore {
     /// Read a record under the lock.
     fn enrollment(&self, site_name: &str) -> Result<Option<EnrollmentRecord>, StoreError> {
         let inner = self.inner.lock().map_err(|_poisoned| poisoned())?;
-        Ok(inner
-            .issued_names
-            .get(site_name)
-            .map(|(held, reserved)| EnrollmentRecord {
-                renewed_at: (held.recorded_at > held.epoch_at).then_some(held.recorded_at),
-                not_after: inner.not_after.get(site_name).copied(),
-                held: held.clone(),
-                reserved: *reserved,
-            }))
+        let Some(Stored::Record(entry)) = inner.names.get(site_name) else {
+            return Ok(None);
+        };
+        let held = entry.held.clone();
+
+        Ok(Some(EnrollmentRecord {
+            renewed_at: (held.recorded_at > held.epoch_at).then_some(held.recorded_at),
+            not_after: entry.not_after,
+            reserved: entry.reserved,
+            held,
+        }))
     }
 
     /// Read the recorded CA under the lock.
