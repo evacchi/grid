@@ -79,6 +79,21 @@ struct Row {
     reason: TokenStream,
 }
 
+/// One arrow of the diagram.
+struct Edge {
+    /// Source state.
+    from: String,
+
+    /// Next state.
+    to: String,
+
+    /// The condition, or empty.
+    when: String,
+
+    /// The events that take it, each once.
+    on: Vec<String>,
+}
+
 /// Expand `#[step]` on `function`.
 ///
 /// # Errors
@@ -233,8 +248,8 @@ struct Walker<'step> {
     /// Rules in order, merged across states.
     rows: Vec<Row>,
 
-    /// Mermaid edges, deduplicated.
-    edges: Vec<String>,
+    /// The diagram's arrows; events that differ in nothing else share one.
+    edges: Vec<Edge>,
 
     /// Whether some arm rejects.
     rejects: bool,
@@ -318,16 +333,17 @@ impl Walker<'_> {
         for state in &from {
             self.edge(state, context, &to);
         }
-        for (on, reason) in reasons(context, written)? {
-            self.push(Row {
-                from: from.clone(),
-                on,
-                when: conditions(context).unwrap_or_else(|| OTHERWISE.to_owned()),
-                to: to.clone(),
-                data: data.clone(),
-                reason,
-            });
-        }
+        let Expr::Path(reason) = written else {
+            return Err(syn::Error::new(written.span(), "a reason is `Reason::Variant`"));
+        };
+        self.push(Row {
+            from,
+            on: text(context.get(1)),
+            when: conditions(context).unwrap_or_else(|| OTHERWISE.to_owned()),
+            to,
+            data,
+            reason: reason.to_token_stream(),
+        });
 
         Ok(())
     }
@@ -354,9 +370,19 @@ impl Walker<'_> {
     fn edge(&mut self, state: &str, context: &Context, to: &str) {
         let on = text(context.get(1));
         let when = conditions(context).map_or_else(String::new, |when| format!(" when {when}"));
-        let line = format!("    {state} --> {to}: {on}{when}");
-        if !self.edges.contains(&line) {
-            self.edges.push(line);
+        let same = |edge: &&mut Edge| edge.from == state && edge.to == to && edge.when == when;
+        let Some(edge) = self.edges.iter_mut().find(same) else {
+            self.edges.push(Edge {
+                from: state.to_owned(),
+                to: to.to_owned(),
+                when,
+                on: vec![on],
+            });
+            return;
+        };
+
+        if !edge.on.contains(&on) {
+            edge.on.push(on);
         }
     }
 }
@@ -465,73 +491,16 @@ fn bind(context: &Context, roles: &[usize], pat: &Pat) -> syn::Result<Context> {
     };
 
     for (role, part) in roles.iter().zip(parts) {
-        if let Some(slot) = inner.get_mut(*role) {
+        // `_` adds nothing to what an enclosing match said.
+        if let Some(slot) = inner
+            .get_mut(*role)
+            .filter(|slot| slot.is_none() || !matches!(part, Pat::Wild(_)))
+        {
             *slot = Some(part.clone());
         }
     }
 
     Ok(inner)
-}
-
-/// `(on, reason)` pairs for a `to` call's reason.
-///
-/// `Reason::X` gives one pair. `outcome.reason()` names a binding in the event
-/// pattern, `outcome @ (A | B)`, and gives one pair per listed alternative.
-fn reasons(context: &Context, reason: &Expr) -> syn::Result<Vec<(String, TokenStream)>> {
-    if let Expr::Path(_) = reason {
-        return Ok(vec![(text(context.get(1)), reason.to_token_stream())]);
-    }
-
-    let error = || syn::Error::new(reason.span(), "a reason is `Reason::Variant` or `binding.reason()`");
-    let Expr::MethodCall(call) = reason else {
-        return Err(error());
-    };
-    let Expr::Path(receiver) = call.receiver.as_ref() else {
-        return Err(error());
-    };
-    let Some(binding) = receiver
-        .path
-        .get_ident()
-        .filter(|_| call.method == "reason" && call.args.is_empty())
-    else {
-        return Err(error());
-    };
-
-    let event = context.get(1).and_then(Option::as_ref);
-    let Some(bound) = event.and_then(|pat| find_binding(pat, binding)) else {
-        return Err(syn::Error::new(
-            binding.span(),
-            format!("bind `{binding} @ (A | B)` in the event pattern, listing each event"),
-        ));
-    };
-
-    alternatives(bound)
-        .into_iter()
-        .map(|alternative| {
-            let Pat::Path(path) = alternative else {
-                return Err(syn::Error::new(alternative.span(), "list each event by name"));
-            };
-            let method = &call.method;
-            Ok((last_segment(&path.path), quote! { #path.#method() }))
-        })
-        .collect()
-}
-
-/// The subpattern `name @ sub` binds, anywhere in `pat`.
-#[expect(
-    clippy::wildcard_enum_match_arm,
-    reason = "syn::Pat is non-exhaustive; the other patterns bind nothing"
-)]
-fn find_binding<'pat>(pat: &'pat Pat, name: &Ident) -> Option<&'pat Pat> {
-    match pat {
-        Pat::Ident(ident) if ident.ident == *name => ident.subpat.as_ref().map(|(_, sub)| sub.as_ref()),
-        Pat::Ident(ident) => ident.subpat.as_ref().and_then(|(_, sub)| find_binding(sub, name)),
-        Pat::TupleStruct(tuple) => tuple.elems.iter().find_map(|elem| find_binding(elem, name)),
-        Pat::Tuple(tuple) => tuple.elems.iter().find_map(|elem| find_binding(elem, name)),
-        Pat::Paren(paren) => find_binding(&paren.pat, name),
-        Pat::Reference(reference) => find_binding(&reference.pat, name),
-        _ => None,
-    }
 }
 
 /// The alternatives of an or-pattern; a single pattern is its own alternative.
@@ -627,7 +596,7 @@ fn last_segment(path: &syn::Path) -> String {
 }
 
 /// `Row`, `table()` and `MERMAID`, compiled for tests only.
-fn table(vis: &syn::Visibility, reason_type: &Type, rows: &[Row], edges: &[String]) -> TokenStream {
+fn table(vis: &syn::Visibility, reason_type: &Type, rows: &[Row], edges: &[Edge]) -> TokenStream {
     let entries = rows.iter().map(|row| {
         let Row {
             from,
@@ -641,12 +610,11 @@ fn table(vis: &syn::Visibility, reason_type: &Type, rows: &[Row], edges: &[Strin
             Row { from: &[#(#from),*], on: #on, when: #when, to: #to, data: #data, reason: #reason }
         }
     });
-    let mut diagram = String::from("stateDiagram-v2\n");
-    for edge in edges {
-        diagram.push_str(edge);
-        diagram.push('\n');
-    }
-    let diagram = syn::LitStr::new(&diagram, Span::call_site());
+    let arrows: Vec<String> = edges
+        .iter()
+        .map(|Edge { from, to, when, on }| format!("    {from} --> {to}: {}{when}\n", on.join(" or ")))
+        .collect();
+    let diagram = syn::LitStr::new(&format!("stateDiagram-v2\n{}", arrows.concat()), Span::call_site());
 
     quote! {
         /// One rule of the step, for documentation and snapshots.
@@ -693,7 +661,7 @@ mod tests {
                 match door {
                     Closed => match (push, facts) {
                         (Hard, Facts { lock: Locked, .. }) => to(Closed, Reason::Locked),
-                        (outcome @ (Hard | Soft), _) => to(Open, outcome.reason()),
+                        (Hard | Soft, _) => to(Open, Reason::Opened),
                     },
                     Open => reject(),
                 }
@@ -799,7 +767,7 @@ mod tests {
     }
 
     #[test]
-    fn an_event_reason_lists_its_events() {
+    fn a_reason_is_named() {
         let error = error(quote! {
             fn step(door: &Door, push: Push) -> Option<Transition<Door, Reason>> {
                 match (door, push) {
@@ -811,8 +779,37 @@ mod tests {
 
         assert_eq!(
             error.as_deref(),
-            Some("bind `outcome @ (A | B)` in the event pattern, listing each event"),
-            "the table needs each event by name"
+            Some("a reason is `Reason::Variant`"),
+            "a call hides which reason it is"
+        );
+    }
+
+    #[test]
+    fn events_that_do_the_same_share_an_arrow() {
+        let function = syn::parse2(quote! {
+            fn step(site: &Site, event: Event) -> Option<Transition<Site, Reason>> {
+                match site {
+                    Known => match event {
+                        Probe(event) => match event {
+                            TimedOut => to(Lost, Reason::TimedOut),
+                            Closed => to(Lost, Reason::Closed),
+                            _ => to(Known, Reason::Verified),
+                        },
+                    },
+                    Lost => reject(),
+                }
+            }
+        })
+        .unwrap_or_else(|_| std::process::abort());
+        let step = expand(&function).map(|step| step.to_string()).unwrap_or_default();
+
+        assert!(
+            step.contains("Known --> Lost: TimedOut or Closed\\n"),
+            "one arrow, both events"
+        );
+        assert!(
+            step.contains("Known --> Known: Probe\\n"),
+            "`_` keeps the outer event's name"
         );
     }
 

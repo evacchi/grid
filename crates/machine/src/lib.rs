@@ -17,8 +17,8 @@
 //! Facts are enums in a struct that derives `Facts`, which names each field
 //! after its type: `lock: Lock`. So rustc checks every combination is covered, and the
 //! macro denies `unreachable_patterns`, so a shadowed arm does not compile.
-//! The macro refuses guards, which hide coverage, and any call but `to`,
-//! `reject` and `binding.reason()`, which keeps the step pure.
+//! The macro refuses guards, which hide coverage, and any call but `to` and
+//! `reject`, which keeps the step pure.
 //!
 //! It generates beside the function, with the function's visibility:
 //!
@@ -65,19 +65,6 @@
 //!         Nudged,
 //!     }
 //!
-//!     trait Reasoned {
-//!         fn reason(&self) -> Reason;
-//!     }
-//!
-//!     impl Reasoned for Push {
-//!         fn reason(&self) -> Reason {
-//!             match self {
-//!                 Push::Hard => Reason::Shoved,
-//!                 Push::Soft => Reason::Nudged,
-//!             }
-//!         }
-//!     }
-//!
 //!     use Door::{Closed, Open};
 //!     use Lock::Locked;
 //!     use Push::{Hard, Soft};
@@ -87,7 +74,8 @@
 //!         match door {
 //!             Closed => match (push, facts) {
 //!                 (_, Facts { lock: Locked, .. }) => to(Closed, Reason::Locked),
-//!                 (outcome @ (Hard | Soft), _) => to(Open, outcome.reason()),
+//!                 (Hard, _) => to(Open, Reason::Shoved),
+//!                 (Soft, _) => to(Open, Reason::Nudged),
 //!             },
 //!             Open => reject(),
 //!         }
@@ -294,6 +282,9 @@
 //!
 //! - `connects_with Current` requires the fact `connects_with` to be `ConnectsWith::Current`. `A | B` allows either
 //!   value, `,` requires both conditions, and `old.origin Invite` reads the state's data. The first matching rule wins.
+//! - `state Held(Record) | Frozen(Record):` gives both states the same rules.
+//! - `on Probe(Outcome):` lets a rule start with the event's value: `Closed | TimedOut, edit Edited => ..` requires
+//!   `Outcome::Closed` or `Outcome::TimedOut`.
 //! - `stay` keeps the state and its data. `Held, Rotated` moves to `Held`, with the data `result Rotated:` writes; a
 //!   field it does not list keeps its value. `result Redeemed = event` writes all of it at once.
 //! - In a result, `old` is the data before the event and `event` is the event's. No line sees another's effect, so

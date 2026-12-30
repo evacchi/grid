@@ -31,7 +31,7 @@ const BLOCKS: [&str; 3] = ["state", "on", "result"];
 /// The state's data before the event, in rules and results.
 const OLD: &str = "old";
 
-/// The event's data, in results.
+/// The event's data, in rules and results.
 const EVENT: &str = "event";
 
 /// A whole `machine!`.
@@ -70,7 +70,7 @@ struct Types {
     reason: Ident,
 }
 
-/// `state Held(Record):` and its events.
+/// `state Held(Record):` and its events; `state Held(Record) | Frozen(Record):` is one of these each.
 struct State {
     /// The variant.
     name: Ident,
@@ -83,15 +83,20 @@ struct State {
 }
 
 /// `on Renew:` and its rules, first match wins.
+#[derive(Clone)]
 struct On {
     /// The variant.
     event: Ident,
+
+    /// The type of the data its rules match: `on Probe(Outcome):`.
+    data: Option<Path>,
 
     /// The rules; one without conditions when written `on Renew => ..`.
     rules: Vec<Rule>,
 }
 
 /// `connects_with Current, asks_for Previous => stay, KeyReused`.
+#[derive(Clone)]
 struct Rule {
     /// Where the rule starts: its first word, or `otherwise`.
     start: Span,
@@ -103,13 +108,14 @@ struct Rule {
     then: Then,
 }
 
-/// `token Absent | Expired`, or `old.origin Invite`.
+/// `token Absent | Expired`, `old.origin Invite`, or the event's own `Verified | PinMismatch`.
+#[derive(Clone)]
 struct Condition {
-    /// Whether it reads the state's data, rather than a fact.
+    /// What it reads.
     source: Source,
 
-    /// The field, named after its type.
-    word: Ident,
+    /// The field, named after its type; none when the values are the event's.
+    word: Option<Ident>,
 
     /// The variants that satisfy it.
     values: Vec<Ident>,
@@ -123,9 +129,13 @@ enum Source {
 
     /// The state's data.
     Old,
+
+    /// The event's data, which is one of the values.
+    Event,
 }
 
 /// The right-hand side of a rule.
+#[derive(Clone)]
 enum Then {
     /// `reject`: the state does not take the event.
     Reject(Span),
@@ -173,7 +183,7 @@ impl Parse for Machine {
         };
         while !input.is_empty() {
             if at(input, "state") {
-                machine.states.push(input.parse()?);
+                machine.states.extend(states(input)?);
             } else if at(input, "result") {
                 machine.results.push(input.parse()?);
             } else {
@@ -212,34 +222,49 @@ impl Parse for Types {
     }
 }
 
-impl Parse for State {
-    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
-        input.parse::<Ident>()?;
-        let name = input.parse()?;
-        let data = if input.peek(syn::token::Paren) {
-            let data;
-            syn::parenthesized!(data in input);
-            Some(data.parse()?)
-        } else {
-            None
-        };
-        input.parse::<Token![:]>()?;
-
-        let mut events = Vec::new();
-        while at(input, "on") {
-            events.push(input.parse()?);
-        }
-        if events.is_empty() {
-            return Err(input.error("expected `on Event:`"));
-        }
-        Ok(Self { name, data, events })
+/// `state Active | Unreachable:`, one [`State`] each, with the same events.
+fn states(input: ParseStream<'_>) -> syn::Result<Vec<State>> {
+    input.parse::<Ident>()?;
+    let mut names = vec![(input.parse::<Ident>()?, carried(input)?)];
+    while input.peek(Token![|]) {
+        input.parse::<Token![|]>()?;
+        names.push((input.parse()?, carried(input)?));
     }
+    input.parse::<Token![:]>()?;
+
+    let mut events: Vec<On> = Vec::new();
+    while at(input, "on") {
+        events.push(input.parse()?);
+    }
+    if events.is_empty() {
+        return Err(input.error("expected `on Event:`"));
+    }
+    Ok(names
+        .into_iter()
+        .map(|(name, data)| State {
+            name,
+            data,
+            events: events.clone(),
+        })
+        .collect())
+}
+
+/// The type in `Held(Record)`; `None` when the variant is named alone.
+fn carried(input: ParseStream<'_>) -> syn::Result<Option<Path>> {
+    if !input.peek(syn::token::Paren) {
+        return Ok(None);
+    }
+
+    let data;
+    syn::parenthesized!(data in input);
+    data.parse().map(Some)
 }
 
 impl Parse for On {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         input.parse::<Ident>()?;
         let event: Ident = input.parse()?;
+        let data = carried(input)?;
         if input.peek(Token![=>]) {
             let only = Rule {
                 start: event.span(),
@@ -248,6 +273,7 @@ impl Parse for On {
             };
             return Ok(Self {
                 event,
+                data,
                 rules: vec![only],
             });
         }
@@ -257,7 +283,7 @@ impl Parse for On {
         while !input.is_empty() && !BLOCKS.iter().any(|block| at(input, block)) {
             rules.push(input.parse()?);
         }
-        Ok(Self { event, rules })
+        Ok(Self { event, data, rules })
     }
 }
 
@@ -285,25 +311,35 @@ impl Parse for Rule {
 
 impl Parse for Condition {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
-        let source = if at(input, OLD) && input.peek2(Token![.]) {
+        let (source, word, first) = if at(input, OLD) && input.peek2(Token![.]) {
             input.parse::<Ident>()?;
             input.parse::<Token![.]>()?;
-            Source::Old
+            let (word, first) = field(input)?;
+            (Source::Old, Some(word), first)
+        } else if capitalized(input) {
+            (Source::Event, None, input.parse()?)
         } else {
-            Source::Facts
+            let (word, first) = field(input)?;
+            (Source::Facts, Some(word), first)
         };
-        let word: Ident = input.parse()?;
-        if !input.peek(Ident) {
-            return Err(input.error(format!("expected a value: `{word} SomeValue`")));
-        }
 
-        let mut values = vec![input.parse()?];
+        let mut values = vec![first];
         while input.peek(Token![|]) {
             input.parse::<Token![|]>()?;
             values.push(input.parse()?);
         }
         Ok(Self { source, word, values })
     }
+}
+
+/// `asks_for Previous`: a field and the first value it may have.
+fn field(input: ParseStream<'_>) -> syn::Result<(Ident, Ident)> {
+    let word: Ident = input.parse()?;
+    if !input.peek(Ident) {
+        return Err(input.error(format!("expected a value: `{word} SomeValue`")));
+    }
+
+    Ok((word, input.parse()?))
 }
 
 impl Parse for Then {
@@ -443,27 +479,37 @@ impl Machine {
 
     /// One event's arm.
     fn on(&self, state: &State, on: &On) -> syn::Result<TokenStream> {
-        let reads_old = on
-            .rules
-            .iter()
-            .flat_map(|rule| &rule.conditions)
-            .any(|condition| condition.source == Source::Old);
+        let reads = |source| {
+            on.rules
+                .iter()
+                .flat_map(|rule| &rule.conditions)
+                .any(|condition| condition.source == source)
+        };
+        let read: Vec<Source> = [Source::Old, Source::Event]
+            .into_iter()
+            .filter(|source| reads(*source))
+            .chain([Source::Facts])
+            .collect();
         let rules = on
             .rules
             .iter()
             .map(|rule| {
-                let pattern = self.pattern(state, rule, reads_old)?;
+                let pattern = self.pattern(state, on, rule, &read)?;
                 let then = self.then(state, &rule.then)?;
                 Ok(quote! { #pattern => #then, })
             })
             .collect::<syn::Result<Vec<_>>>()?;
 
         // Cases no rule covers are reported on the event.
-        let facts = Ident::new("facts", on.event.span());
+        let matched = read.iter().map(|source| match source {
+            Source::Facts => Ident::new("facts", on.event.span()),
+            Source::Old => Ident::new(OLD, on.event.span()),
+            Source::Event => Ident::new(EVENT, on.event.span()),
+        });
         let body = match on.rules.as_slice() {
             [only] if only.conditions.is_empty() => self.then(state, &only.then)?,
-            _ if reads_old => quote! { match (old, #facts) { #(#rules)* } },
-            _ => quote! { match #facts { #(#rules)* } },
+            _ if read.len() == 1 => quote! { match #(#matched)* { #(#rules)* } },
+            _ => quote! { match (#(#matched),*) { #(#rules)* } },
         };
 
         let (ty, name) = (&self.types.event, &on.event);
@@ -475,7 +521,7 @@ impl Machine {
                 Then::Stay(_) | Then::Reject(_) => None,
             })
             .any(Writes::read_event);
-        let pattern = if used {
+        let pattern = if used || reads(Source::Event) {
             quote! { #ty::#name(event) }
         } else {
             quote! { #ty::#name { .. } }
@@ -483,19 +529,27 @@ impl Machine {
         Ok(quote! { #pattern => #body, })
     }
 
-    /// A rule's conditions as a pattern on the facts, or on the state's data and the facts.
-    fn pattern(&self, state: &State, rule: &Rule, reads_old: bool) -> syn::Result<TokenStream> {
-        let facts = &self.types.facts;
-        let facts = fields(&facts.to_token_stream(), rule, Source::Facts);
-        if !reads_old {
-            return Ok(facts);
-        }
+    /// A rule's conditions as a pattern on what the event's rules read.
+    fn pattern(&self, state: &State, on: &On, rule: &Rule, read: &[Source]) -> syn::Result<TokenStream> {
+        let missing = |name: &Ident| Err(syn::Error::new(rule.start, format!("`{name}` carries no data")));
+        let patterns = read
+            .iter()
+            .map(|source| match (source, &state.data, &on.data) {
+                (Source::Facts, ..) => Ok(fields(&self.types.facts.to_token_stream(), rule, Source::Facts)),
+                (Source::Old, Some(data), _) => Ok(fields(&data.to_token_stream(), rule, Source::Old)),
+                (Source::Old, None, _) => missing(&state.name),
+                (Source::Event, _, Some(data)) => variants(data, rule),
+                (Source::Event, _, None) => Err(syn::Error::new(
+                    on.event.span(),
+                    format!("name the type its rules match: `on {}(SomeType):`", on.event),
+                )),
+            })
+            .collect::<syn::Result<Vec<_>>>()?;
 
-        let Some(data) = &state.data else {
-            return Err(syn::Error::new(rule.start, format!("`{}` carries no data", state.name)));
-        };
-        let old = fields(&data.to_token_stream(), rule, Source::Old);
-        Ok(quote_spanned! {rule.start=> (#old, #facts) })
+        if let [only] = patterns.as_slice() {
+            return Ok(only.clone());
+        }
+        Ok(quote_spanned! {rule.start=> (#(#patterns),*) })
     }
 
     /// What a rule does, as a `to` or `reject` call.
@@ -602,17 +656,52 @@ fn fields(ty: &TokenStream, rule: &Rule, source: Source) -> TokenStream {
     };
 
     let patterns = conditions.iter().map(|Condition { word, values, .. }| {
-        let fact = pascal_case(word);
+        let fact = word.as_ref().map(pascal_case);
         // Braces match a variant whether or not it carries data.
         let variants = values.iter().map(|value| quote! { #fact::#value { .. } });
         quote! { #word: #(#variants)|* }
     });
-    let ty = respan(ty.clone(), first.word.span());
+    let ty = respan(ty.clone(), first.word.as_ref().map_or(rule.start, Ident::span));
     let end = last.values.last().map_or(rule.start, Ident::span);
     let mut body = proc_macro2::Group::new(proc_macro2::Delimiter::Brace, quote! { #(#patterns,)* .. });
     body.set_span(end);
 
     quote! { #ty #body }
+}
+
+/// The event's variants a rule names; `_` when it names none.
+///
+/// # Errors
+///
+/// Two lists of variants: an event is one of them.
+fn variants(ty: &Path, rule: &Rule) -> syn::Result<TokenStream> {
+    let mut lists = rule
+        .conditions
+        .iter()
+        .filter(|condition| condition.source == Source::Event);
+    let Some(Condition { values, .. }) = lists.next() else {
+        return Ok(quote_spanned! {rule.start=> _ });
+    };
+    if let Some(second) = lists.next().and_then(|condition| condition.values.first()) {
+        return Err(syn::Error::new(
+            second.span(),
+            "the event has one value: join them with `|`",
+        ));
+    }
+
+    let named = values.iter().map(|value| {
+        let ty = respan(ty.to_token_stream(), value.span());
+        quote! { #ty::#value { .. } }
+    });
+    Ok(quote! { #(#named)|* })
+}
+
+/// Whether the next word is a Rust variant, not a field: `Verified`, not `gossip`.
+fn capitalized(input: ParseStream<'_>) -> bool {
+    input
+        .cursor()
+        .ident()
+        .is_some_and(|(ident, _)| ident.to_string().starts_with(char::is_uppercase))
 }
 
 /// Whether the next word is `word`.
@@ -734,6 +823,45 @@ mod tests {
     }
 
     #[test]
+    fn a_rule_may_match_the_events_value() {
+        let lowered = lower(quote! {
+            fn step(Phase, Event, Facts) -> Reason;
+            state Active | Lost:
+                on Probe(Outcome):
+                    gossip Refused => Active, Refused
+                    TimedOut | Closed, edit Edited => Active, Unverified
+                    otherwise => stay, Known
+        });
+        let rules = |state: TokenStream| {
+            quote! {
+                Phase::#state => match event {
+                    Event::Probe(event) => match (event, facts) {
+                        (_, Facts { gossip: Gossip::Refused { .. }, .. }) => to(Phase::Active, Reason::Refused),
+                        (
+                            Outcome::TimedOut { .. } | Outcome::Closed { .. },
+                            Facts { edit: Edit::Edited { .. }, .. }
+                        ) => to(Phase::Active, Reason::Unverified),
+                        (_, _) => to(Phase::#state, Reason::Known),
+                    },
+                },
+            }
+        };
+        let (active, lost) = (rules(quote! { Active }), rules(quote! { Lost }));
+
+        assert_eq!(
+            lowered,
+            Ok(quote! {
+                #[::machine::step]
+                fn step(state: &Phase, event: Event, facts: Facts) -> Option<Transition<Phase, Reason>> {
+                    match state { #active #lost }
+                }
+            }
+            .to_string()),
+            "both states get every rule, and `stay` means each its own"
+        );
+    }
+
+    #[test]
     fn a_result_is_all_of_the_next_states_data() {
         let lowered = lower(quote! {
             fn step(Token, Event, Facts) -> Reason;
@@ -794,6 +922,14 @@ mod tests {
             (
                 quote! { state Free: on Enroll: history => stay, Taken },
                 "expected a value: `history SomeValue`",
+            ),
+            (
+                quote! { state Free: on Probe: Verified => stay, Taken },
+                "name the type its rules match: `on Probe(SomeType):`",
+            ),
+            (
+                quote! { state Free: on Probe(Outcome): Verified, Closed => stay, Taken },
+                "the event has one value: join them with `|`",
             ),
             (quote! { state Free: }, "unexpected end of input, expected `on Event:`"),
             (quote! { rule Free: }, "expected `state Name:` or `result Name:`"),
