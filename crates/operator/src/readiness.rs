@@ -10,10 +10,13 @@ use std::{
     time::{Duration, Instant},
 };
 
+use self::lifecycle::{Count, Endpoints, Engine, Facts};
 use crate::{
     crd::inference_provider::{Condition, ConditionStatus},
     signals::Observation,
 };
+
+mod lifecycle;
 
 /// Metric names that count a pool's ready endpoints, preferred first.
 pub(crate) const DEFAULT_READY_ENDPOINTS: [&str; 2] = grid_signals::llm_d::ENDPOINT_METRICS;
@@ -22,13 +25,6 @@ pub(crate) const DEFAULT_READY_ENDPOINTS: [&str; 2] = grid_signals::llm_d::ENDPO
 /// stops reporting when the pool has no units, while the pool gauges freeze at their last
 /// values, so their absence tells a drained pool from a live one.
 pub(crate) const PER_UNIT_QUEUE: [&str; 2] = grid_signals::llm_d::PER_UNIT_QUEUE_METRICS;
-
-/// Consecutive scrapes reading zero ready endpoints before a provider is not ready,
-/// and reading some before it is ready again.
-///
-/// One reading can catch a pod between its metrics going stale and a fresh one, and a
-/// pool that just drained can read ready once before its first request lands.
-pub(crate) const STREAK: u32 = 2;
 
 /// How recently the engine must have answered for a zero count to read as busy, not down.
 ///
@@ -243,16 +239,10 @@ struct Probe {
     failure: Option<ScrapeClass>,
     /// What the latest success lacked, when it exposed no ready-endpoint count.
     missing: Option<String>,
-    /// Consecutive successful scrapes that read zero ready endpoints.
-    zero_streak: u32,
-    /// Consecutive successful scrapes that read some ready endpoints.
-    ready_streak: u32,
-    /// Whether the count marks the provider not ready, with [`STREAK`] hysteresis both ways.
-    no_endpoints: bool,
+    /// What the counts say of the endpoints.
+    endpoints: Endpoints,
     /// When the EPP last recorded an engine answer for this provider.
     last_progress: Option<Instant>,
-    /// Whether the latest zero count came while the engine was answering.
-    busy: bool,
     /// When a scrape last carried a per-unit series, so their absence means something.
     units_last_seen: Option<Instant>,
     /// Recent EPP latency snapshots.
@@ -260,19 +250,25 @@ struct Probe {
 }
 
 impl Probe {
-    /// Fold one scrape reading zero ready endpoints into this probe.
-    fn count_a_zero(&mut self, now: Instant) {
-        self.zero_streak = self.zero_streak.saturating_add(1);
-        self.ready_streak = 0;
-        self.busy = self
-            .last_progress
-            .is_some_and(|at| now.saturating_duration_since(at) <= PROGRESS_WINDOW);
-        // Answering releases the verdict as well as holding it off. Recovery that required
-        // the endpoint count to come back could not fire when the count was what broke:
-        // exclusion stops the traffic, and a verdict that needs traffic to clear would hold
-        // for as long as the metrics stayed down.
-        self.no_endpoints = (self.no_endpoints || self.zero_streak >= STREAK) && !self.busy;
-        if self.no_endpoints {
+    /// Fold one successful scrape's `count` into this probe.
+    fn count(&mut self, key: &str, count: Count, now: Instant) {
+        let answered = |at: Instant| now.saturating_duration_since(at) <= PROGRESS_WINDOW;
+        let facts = Facts {
+            engine: if self.last_progress.is_some_and(answered) {
+                Engine::Answering
+            } else {
+                Engine::Silent
+            },
+        };
+        let Some(next) = lifecycle::step(&self.endpoints, count, facts) else {
+            return;
+        };
+
+        if next.state != self.endpoints {
+            tracing::debug!(provider = key, endpoints = ?next.state, reason = next.reason.code(), "ready endpoints");
+        }
+        self.endpoints = next.state;
+        if self.endpoints == Endpoints::Down {
             // Down is the end of the drain story, so recovery reasons from the series it
             // sees next rather than from one a previous pool reported.
             self.units_last_seen = None;
@@ -406,22 +402,12 @@ impl ReadinessStore {
         let mut probes = self.probes();
         let probe = probes.entry(key.to_owned()).or_default();
         probe.first_attempt.get_or_insert(now);
-        match ready_endpoints {
-            Some(count) if count < 1.0 => probe.count_a_zero(now),
-            Some(_) => {
-                probe.ready_streak = probe.ready_streak.saturating_add(1);
-                probe.zero_streak = 0;
-                probe.busy = false;
-                probe.no_endpoints &= probe.ready_streak < STREAK;
-            },
-            // No count to read: reachable is all that is known.
-            None => {
-                probe.zero_streak = 0;
-                probe.ready_streak = 0;
-                probe.busy = false;
-                probe.no_endpoints = false;
-            },
-        }
+        let count = match ready_endpoints {
+            Some(count) if count < 1.0 => Count::Zero,
+            Some(_) => Count::Some,
+            None => Count::Missing,
+        };
+        probe.count(key, count, now);
         probe.last_good = Some(now);
         probe.ready_endpoints = ready_endpoints;
         probe.unpublished = Some(observations);
@@ -520,10 +506,10 @@ fn evaluate(probe: &Probe, fresh: bool, unavailable: bool, stale_after: Duration
 /// The verdict for a freshly scraped provider, from its ready-endpoint count.
 fn from_ready_endpoints(probe: &Probe) -> Verdict {
     let count = probe.ready_endpoints;
-    if probe.no_endpoints {
+    if matches!(probe.endpoints, Endpoints::Down | Endpoints::Recovering) {
         let message = match count {
             Some(count) if count >= 1.0 => format!("{count} ready endpoints, awaiting a second scrape"),
-            _ => format!("0 ready endpoints for {STREAK} or more scrapes"),
+            _ => "0 ready endpoints for 2 or more scrapes".to_owned(),
         };
         return Verdict {
             reason: Reason::NoEndpointsReady,
@@ -541,15 +527,15 @@ fn from_ready_endpoints(probe: &Probe) -> Verdict {
     };
     Verdict {
         reason: Reason::Ready,
-        message: ready_message(count, probe.busy),
+        message: ready_message(count, probe.endpoints),
     }
 }
 
 /// The detail for a ready provider counting `count` endpoints.
-fn ready_message(count: f64, busy: bool) -> String {
+fn ready_message(count: f64, endpoints: Endpoints) -> String {
     if count >= 1.0 {
         format!("{count} ready endpoints")
-    } else if busy {
+    } else if endpoints == Endpoints::Busy {
         format!(
             "0 ready endpoints, but the engine answered in the last {}s",
             PROGRESS_WINDOW.as_secs()
@@ -1226,7 +1212,7 @@ mod tests {
     fn providers_are_keyed_per_network() {
         let store = ReadinessStore::default();
         let now = Instant::now();
-        for _ in 0..STREAK {
+        for _ in 0..2 {
             store.record_success(&key("east", "p"), Some(0.0), None, Vec::new(), now);
         }
         store.record_success(&key("west", "p"), Some(3.0), None, Vec::new(), now);
