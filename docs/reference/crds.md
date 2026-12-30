@@ -953,14 +953,14 @@ stateDiagram-v2
     Connecting --> Active: Verified or AdvertisedCertificateMismatch
     Connecting --> Connecting: AddressMissing or ConnectTimeout or ConnectionFailed or PlaintextUnreachable or PlaintextReachable or HandshakeTimeout or TrustMaterialMissing or TrustMaterialInvalid or TlsProtocolError or UntrustedIssuer or IdentityMismatch or CertificateExpired or CertificateNotYetValid or PinMismatch
     Active --> Discovered: Probe when gossip: Refused
-    Unreachable --> Discovered: Probe when gossip: Refused
     Active --> Active: Verified or AdvertisedCertificateMismatch
-    Unreachable --> Active: Verified or AdvertisedCertificateMismatch
     Active --> Connecting: AddressMissing or ConnectTimeout or ConnectionFailed or PlaintextUnreachable when edit: Edited
-    Unreachable --> Connecting: AddressMissing or ConnectTimeout or ConnectionFailed or PlaintextUnreachable when edit: Edited
     Active --> Unreachable: AddressMissing or ConnectTimeout or ConnectionFailed or PlaintextUnreachable
-    Unreachable --> Unreachable: AddressMissing or ConnectTimeout or ConnectionFailed or PlaintextUnreachable
     Active --> Connecting: PlaintextReachable or HandshakeTimeout or TrustMaterialMissing or TrustMaterialInvalid or TlsProtocolError or UntrustedIssuer or IdentityMismatch or CertificateExpired or CertificateNotYetValid or PinMismatch
+    Unreachable --> Discovered: Probe when gossip: Refused
+    Unreachable --> Active: Verified or AdvertisedCertificateMismatch
+    Unreachable --> Connecting: AddressMissing or ConnectTimeout or ConnectionFailed or PlaintextUnreachable when edit: Edited
+    Unreachable --> Unreachable: AddressMissing or ConnectTimeout or ConnectionFailed or PlaintextUnreachable
     Unreachable --> Connecting: PlaintextReachable or HandshakeTimeout or TrustMaterialMissing or TrustMaterialInvalid or TlsProtocolError or UntrustedIssuer or IdentityMismatch or CertificateExpired or CertificateNotYetValid or PinMismatch
     Left --> Left: Reconcile
 ```
