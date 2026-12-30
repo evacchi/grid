@@ -696,7 +696,128 @@ pub(super) mod name {
 mod tests {
     use std::fmt::Write as _;
 
-    use super::{name, token};
+    use time::{Duration, OffsetDateTime};
+    use uuid::Uuid;
+
+    use super::{Key, OptIn, Sign, name, token};
+    use crate::store::renewal::{self, Held, RECORD_SKEW, Refusal, RenewAction, Renewal, SeedRecord, Seeded};
+
+    #[test]
+    fn the_renew_rules_agree_with_decide() {
+        let epoch = OffsetDateTime::UNIX_EPOCH.saturating_add(Duration::days(100));
+        let recorded = epoch.saturating_add(Duration::days(1));
+        let second = Duration::seconds(1);
+        let floor = epoch.saturating_sub(RECORD_SKEW);
+        let ceiling = recorded.saturating_add(RECORD_SKEW);
+        let times = [
+            floor.saturating_sub(second),
+            floor,
+            epoch,
+            ceiling,
+            ceiling.saturating_add(second),
+        ];
+        let mut cases = 0_u32;
+        for presented in KEYS {
+            for requested in KEYS {
+                for previous in [Some(PREVIOUS), None] {
+                    for frozen in [false, true] {
+                        for not_before in times {
+                            let held = Held {
+                                frozen,
+                                recorded_at: recorded,
+                                ..Held::new(Uuid::nil(), CURRENT.to_owned(), previous.map(str::to_owned), epoch)
+                            };
+                            let renewal = Renewal {
+                                site_name: "site".to_owned(),
+                                presented_key: presented.to_owned(),
+                                requested_key: requested.to_owned(),
+                                presented_not_before: not_before,
+                            };
+                            let state = if frozen { name::Name::Frozen } else { name::Name::Held };
+                            let decided = renewal::decide(Some(&held), &renewal);
+                            let wanted_state = if decided == Err(Refusal::Forked) {
+                                name::Name::Frozen
+                            } else {
+                                state
+                            };
+                            let wanted = match decided {
+                                Ok(RenewAction::Rotate) => name::Reason::Rotated,
+                                Ok(RenewAction::Resign) => name::Reason::Resigned,
+                                Err(Refusal::UnknownSite) => name::Reason::UnknownSite,
+                                Err(Refusal::KeyReused) => name::Reason::KeyReused,
+                                Err(Refusal::Forked) => name::Reason::Forked,
+                                Err(Refusal::Frozen) => name::Reason::Frozen,
+                                Err(Refusal::Superseded) => name::Reason::Superseded,
+                                Err(Refusal::RecordBehind) => name::Reason::RecordBehind,
+                            };
+                            let stepped = name::step(&state, name::Event::Renew, renew_facts(&held, &renewal));
+                            assert_eq!(
+                                stepped.map(|next| (next.state, next.reason)),
+                                Some((wanted_state, wanted)),
+                                "presented {presented}, requested {requested}, previous {previous:?}, frozen {frozen}, \
+                                 notBefore {not_before}"
+                            );
+                            cases = cases.saturating_add(1);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 320, "every combination ran");
+    }
+
+    #[test]
+    fn the_seed_rules_agree_with_seed_decision() {
+        let epoch = OffsetDateTime::UNIX_EPOCH;
+        let mut cases = 0_u32;
+        for reserved in [false, true] {
+            for applied in [None, Some(5)] {
+                for generation in [4, 5, 6] {
+                    for key in [CURRENT, PREVIOUS, OTHER] {
+                        for previous in [Some(PREVIOUS), None] {
+                            for frozen in [false, true] {
+                                let held = Held {
+                                    frozen,
+                                    seed_generation: applied,
+                                    ..Held::new(Uuid::nil(), CURRENT.to_owned(), previous.map(str::to_owned), epoch)
+                                };
+                                let seed = SeedRecord {
+                                    site_name: "site".to_owned(),
+                                    key_sha256: key.to_owned(),
+                                    generation,
+                                    issued_at: epoch,
+                                };
+                                let state = if frozen { name::Name::Frozen } else { name::Name::Held };
+                                let decided = renewal::seed_decision(Some((&held, reserved)), &seed);
+                                let wanted_state = if matches!(decided, Seeded::Reset { .. }) {
+                                    name::Name::Held
+                                } else {
+                                    state
+                                };
+                                let wanted = match decided {
+                                    Seeded::Registered => name::Reason::Registered,
+                                    Seeded::Reset { .. } => name::Reason::Reset,
+                                    Seeded::Acknowledged => name::Reason::Acknowledged,
+                                    Seeded::Unchanged => name::Reason::SeedUnchanged,
+                                    Seeded::Older => name::Reason::SeedOlder,
+                                    Seeded::NotReserved => name::Reason::NotReserved,
+                                };
+                                let stepped = name::step(&state, name::Event::Seed, seed_facts(&held, reserved, &seed));
+                                assert_eq!(
+                                    stepped.map(|next| (next.state, next.reason)),
+                                    Some((wanted_state, wanted)),
+                                    "reserved {reserved}, applied {applied:?}, seed {generation}, key {key}, \
+                                     previous {previous:?}, frozen {frozen}"
+                                );
+                                cases = cases.saturating_add(1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 144, "every combination ran");
+    }
 
     #[test]
     fn the_token_rules_print() {
@@ -723,6 +844,86 @@ mod tests {
     // -----------------------------------------------------------------------
     // Test Utilities
     // -----------------------------------------------------------------------
+
+    /// The record's current key.
+    const CURRENT: &str = "current";
+
+    /// The key the current one replaced.
+    const PREVIOUS: &str = "previous";
+
+    /// A key the record never held.
+    const OTHER: &str = "other";
+
+    /// Every key a request can present or ask for.
+    const KEYS: [&str; 4] = [CURRENT, PREVIOUS, OTHER, "another"];
+
+    /// Facts no renew or seed rule reads.
+    fn base() -> name::Facts {
+        name::Facts {
+            token: token::Token::Absent,
+            opt_in: OptIn::Refuses,
+            sign: Sign::Signed,
+            key: Key::New,
+            origin: name::Origin::Token,
+            generation: name::Generation::Newer,
+            seeded: name::Seeded::Unknown,
+            presented: name::Presented::Stray,
+            requested: name::Requested::Other,
+            leaf: name::Leaf::Within,
+        }
+    }
+
+    /// What the renew rules read from a record and a request.
+    fn renew_facts(held: &Held, renewal: &Renewal) -> name::Facts {
+        let previous = held.previous_key.as_ref();
+        let presented = if renewal.presented_key == held.current_key {
+            name::Presented::Current
+        } else if previous == Some(&renewal.presented_key) {
+            name::Presented::Previous
+        } else {
+            name::Presented::Stray
+        };
+        let requested = if renewal.requested_key == renewal.presented_key {
+            name::Requested::Presented
+        } else if renewal.requested_key == held.current_key {
+            name::Requested::Current
+        } else if previous == Some(&renewal.requested_key) {
+            name::Requested::Previous
+        } else {
+            name::Requested::Other
+        };
+        let leaf = if renewal.presented_not_before.saturating_add(RECORD_SKEW) < held.epoch_at {
+            name::Leaf::BeforeEpoch
+        } else if renewal.presented_not_before > held.recorded_at.saturating_add(RECORD_SKEW) {
+            name::Leaf::AfterRecord
+        } else {
+            name::Leaf::Within
+        };
+
+        name::Facts {
+            presented,
+            requested,
+            leaf,
+            ..base()
+        }
+    }
+
+    /// What the seed rules read from a record and a seed.
+    fn seed_facts(held: &Held, reserved: bool, seed: &SeedRecord) -> name::Facts {
+        let generation = match held.seed_generation {
+            Some(applied) if applied > seed.generation => name::Generation::Older,
+            Some(applied) if applied == seed.generation => name::Generation::Same,
+            _ => name::Generation::Newer,
+        };
+        let known = held.current_key == seed.key_sha256 || held.previous_key.as_ref() == Some(&seed.key_sha256);
+
+        name::Facts {
+            origin: if reserved { name::Origin::Bootstrap } else { name::Origin::Token },
+            generation,
+            seeded: if known { name::Seeded::Known } else { name::Seeded::Unknown },
+            ..base()
+        }
+    }
 
     /// The Markdown table header.
     const HEADER: &str = "| From | On | When | To | Result |\n|---|---|---|---|---|\n";
