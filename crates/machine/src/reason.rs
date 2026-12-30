@@ -1,24 +1,14 @@
-//! `#[derive(Reason)]`: a status code per variant, and optionally its message and error.
-//!
-//! ```text
-//! #[reason(error = StoreError)]                      the type `error()` returns
-//! enum Reason {
-//!     Redeemed,                                      a code alone
-//!     #[reason(error = StoreError::NameTaken)]
-//!     NameTaken,                                     the error a caller gets
-//! }
-//! ```
+//! `#[derive(Reason)]`: a status code per variant, and optionally its message.
 
 use proc_macro2::TokenStream;
 use quote::quote;
-use syn::{Attribute, Data, DeriveInput, Expr, Fields, Ident, LitStr, Type};
+use syn::{Attribute, Data, DeriveInput, Fields, Ident, LitStr};
 
 /// Expand `#[derive(Reason)]` on a fieldless enum.
 ///
 /// # Errors
 ///
-/// A non-enum, a variant with fields, messages on only some variants, or a variant's error
-/// without the enum's error type.
+/// A non-enum, a variant with fields, or messages on only some variants.
 pub(crate) fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     let Data::Enum(data) = &input.data else {
         return Err(syn::Error::new(input.ident.span(), "`Reason` derives on an enum"));
@@ -26,14 +16,13 @@ pub(crate) fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
 
     let mut codes: Vec<(LitStr, Vec<Ident>)> = Vec::new();
     let mut messages = Vec::new();
-    let mut errors = Vec::new();
     let mut silent = None;
     for variant in &data.variants {
         if !matches!(variant.fields, Fields::Unit) {
             return Err(syn::Error::new(variant.ident.span(), "a reason variant has no fields"));
         }
 
-        let Said { code, message, error } = attribute(&variant.attrs)?;
+        let (code, message) = attribute(&variant.attrs)?;
         let code = code.unwrap_or_else(|| LitStr::new(&variant.ident.to_string(), variant.ident.span()));
         match codes.iter_mut().find(|(seen, _)| seen.value() == code.value()) {
             Some((_, variants)) => variants.push(variant.ident.clone()),
@@ -42,9 +31,6 @@ pub(crate) fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
         match message {
             Some(message) => messages.push((variant.ident.clone(), message)),
             None => silent = Some(variant.ident.clone()),
-        }
-        if let Some(error) = error {
-            errors.push((variant.ident.clone(), error));
         }
     }
 
@@ -62,7 +48,6 @@ pub(crate) fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
         .iter()
         .map(|(code, variants)| quote! { #(Self::#variants)|* => #code, });
     let message = message(vis, &messages);
-    let error = error(vis, error_type(&input.attrs)?, &errors)?;
 
     Ok(quote! {
         impl #name {
@@ -74,8 +59,6 @@ pub(crate) fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
             }
 
             #message
-
-            #error
         }
     })
 }
@@ -99,87 +82,27 @@ fn message(vis: &syn::Visibility, messages: &[(Ident, LitStr)]) -> Option<TokenS
     })
 }
 
-/// `error()`, when the enum names its error type.
-fn error(vis: &syn::Visibility, ty: Option<Type>, errors: &[(Ident, Expr)]) -> syn::Result<Option<TokenStream>> {
-    let Some(ty) = ty else {
-        return match errors.first() {
-            None => Ok(None),
-            Some((variant, _)) => Err(syn::Error::new(
-                variant.span(),
-                "name the error type on the enum: `#[reason(error = SomeError)]`",
-            )),
-        };
-    };
-
-    let arms = errors
-        .iter()
-        .map(|(variant, error)| quote! { Self::#variant => ::core::option::Option::Some(#error), });
-    Ok(Some(quote! {
-        /// The error a caller gets; `None` when the reason is not a refusal the caller sees.
-        #vis fn error(self) -> ::core::option::Option<#ty> {
-            #[allow(unreachable_patterns, reason = "every reason may have an error")]
-            match self {
-                #(#arms)*
-                _ => ::core::option::Option::None,
-            }
-        }
-    }))
-}
-
-/// What a variant's `#[reason(..)]` says.
-#[derive(Default)]
-struct Said {
-    /// The code; the variant's name when absent.
-    code: Option<LitStr>,
-
-    /// The message.
-    message: Option<LitStr>,
-
-    /// The error.
-    error: Option<Expr>,
-}
-
-/// The type in the enum's `#[reason(error = SomeError)]`.
-fn error_type(attrs: &[Attribute]) -> syn::Result<Option<Type>> {
-    let mut ty = None;
-    for attr in attrs.iter().filter(|attr| attr.path().is_ident("reason")) {
-        attr.parse_nested_meta(|meta| {
-            if !meta.path.is_ident("error") {
-                return Err(meta.error("expected `error`"));
-            }
-            ty = Some(meta.value()?.parse()?);
-            Ok(())
-        })?;
-    }
-
-    Ok(ty)
-}
-
-/// A variant's `#[reason(code = "..", message = "..", error = ..)]`.
-fn attribute(attrs: &[Attribute]) -> syn::Result<Said> {
-    let mut said = Said::default();
+/// The code and message in a variant's `#[reason(code = "..", message = "..")]`.
+fn attribute(attrs: &[Attribute]) -> syn::Result<(Option<LitStr>, Option<LitStr>)> {
+    let mut code = None;
+    let mut message = None;
     for attr in attrs.iter().filter(|attr| attr.path().is_ident("reason")) {
         attr.parse_nested_meta(|meta| {
             if meta.path.is_ident("code") {
-                said.code = Some(meta.value()?.parse()?);
+                code = Some(meta.value()?.parse()?);
                 return Ok(());
             }
 
             if meta.path.is_ident("message") {
-                said.message = Some(meta.value()?.parse()?);
+                message = Some(meta.value()?.parse()?);
                 return Ok(());
             }
 
-            if meta.path.is_ident("error") {
-                said.error = Some(meta.value()?.parse()?);
-                return Ok(());
-            }
-
-            Err(meta.error("expected `code`, `message` or `error`"))
+            Err(meta.error("expected `code` or `message`"))
         })?;
     }
 
-    Ok(said)
+    Ok((code, message))
 }
 
 #[cfg(test)]
@@ -195,23 +118,6 @@ mod tests {
 
         assert!(expanded.contains("fn code"), "the code is the name");
         assert!(!expanded.contains("fn message"), "no message to return");
-        assert!(!expanded.contains("fn error"), "no error to return");
-    }
-
-    #[test]
-    fn an_error_is_what_the_caller_gets() {
-        let expanded = derived(quote! {
-            #[reason(error = StoreError)]
-            enum Reason {
-                Opened,
-                #[reason(error = StoreError::Locked)]
-                Locked,
-            }
-        })
-        .unwrap_or_default();
-
-        assert!(expanded.contains("Option < StoreError >"), "of the enum's error type");
-        assert!(expanded.contains("Some (StoreError :: Locked)"), "as written");
     }
 
     #[test]
@@ -222,12 +128,8 @@ mod tests {
                 "missing `#[reason(message = \"..\")]`: other reasons have one",
             ),
             (
-                quote! { enum Reason { #[reason(error = StoreError::Locked)] Locked } },
-                "name the error type on the enum: `#[reason(error = SomeError)]`",
-            ),
-            (
                 quote! { enum Reason { #[reason(text = "locked")] Locked } },
-                "expected `code`, `message` or `error`",
+                "expected `code` or `message`",
             ),
             (quote! { enum Reason { Locked(u8) } }, "a reason variant has no fields"),
         ];
