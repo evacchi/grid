@@ -570,21 +570,15 @@ impl MemoryStore {
             })
             .ok_or(StoreError::TokenInvalid)?;
 
-        // Sign before consuming, so a signing failure leaves the token unspent.
-        let signed = if inner.issued_names.contains_key(&pin.site_name) {
-            Err(StoreError::NameTaken)
-        } else if !allow_deleted_name && inner.deleted_names.contains(&pin.site_name) {
-            Err(StoreError::NameDeleted)
-        } else {
-            sign(&pin)
-        };
-        let issued = match signed {
-            Err(lost @ StoreError::NameDeleted) => {
-                inner.forget(token_id);
-                return Err(lost);
-            },
-            signed => signed?,
-        };
+        // Sign before anything else, so a signing failure leaves the token unspent.
+        let issued = sign(&pin)?;
+        if inner.issued_names.contains_key(&pin.site_name) {
+            return Err(StoreError::NameTaken);
+        }
+        if !allow_deleted_name && inner.deleted_names.contains(&pin.site_name) {
+            inner.forget(token_id);
+            return Err(StoreError::NameDeleted);
+        }
         if !inner.enrolled_keys.insert(issued.public_key_sha256.clone()) {
             return Err(StoreError::KeyReused);
         }

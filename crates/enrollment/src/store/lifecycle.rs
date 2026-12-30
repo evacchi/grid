@@ -271,6 +271,8 @@ pub(super) mod token {
             Live => match (event, facts) {
                 (Mint, Facts { retry: Same, .. }) => to(Live, Reason::Retried),
                 (Mint, _) => to(Live, Reason::IdInUse),
+                // Signing comes first, so its failure never costs the site its token.
+                (Redeem(_), Facts { sign: Failed, .. }) => to(Live, Reason::SignFailed),
                 (
                     Redeem(_),
                     Facts {
@@ -287,7 +289,6 @@ pub(super) mod token {
                         ..
                     },
                 ) => to(Absent, Reason::NameDeleted),
-                (Redeem(_), Facts { sign: Failed, .. }) => to(Live, Reason::SignFailed),
                 (Redeem(_), Facts { history: Enrolled, .. }) => to(Live, Reason::KeyReused),
                 (Redeem(enrollment), _) => to(Spent(enrollment), Reason::Redeemed),
                 (Revoke, _) => to(Absent, Reason::Revoked),
@@ -695,8 +696,8 @@ pub(super) mod name {
                         ..
                     },
                 ) => to(Deleted, Reason::TokenInvalid),
-                (Redeem(_), Facts { opt_in: Refuses, .. }) => to(Deleted, Reason::NameDeleted),
                 (Redeem(_), Facts { sign: Failed, .. }) => to(Deleted, Reason::SignFailed),
+                (Redeem(_), Facts { opt_in: Refuses, .. }) => to(Deleted, Reason::NameDeleted),
                 (Redeem(_), Facts { history: Enrolled, .. }) => to(Deleted, Reason::KeyReused),
                 (Redeem(new), _) => to(
                     Held(Record {
@@ -737,6 +738,7 @@ pub(super) mod name {
                         ..
                     },
                 ) => to(Held(*record), Reason::TokenInvalid),
+                (Redeem(_), Facts { sign: Failed, .. }) => to(Held(*record), Reason::SignFailed),
                 (Redeem(_), _) => to(Held(*record), Reason::NameTaken),
 
                 // The request names a key the record already holds, or one enrolled before.
@@ -849,6 +851,7 @@ pub(super) mod name {
                         ..
                     },
                 ) => to(Frozen(*record), Reason::TokenInvalid),
+                (Redeem(_), Facts { sign: Failed, .. }) => to(Frozen(*record), Reason::SignFailed),
                 (Redeem(_), _) => to(Frozen(*record), Reason::NameTaken),
 
                 (Renew(_), _) => to(Frozen(*record), Reason::Frozen),
