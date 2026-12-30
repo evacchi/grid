@@ -9,7 +9,7 @@
 //! `*` the `GridNetwork` controller writes `Discovered`. `step` holds every rule;
 //! `facts` computes what the rules read from a site.
 
-use machine::{Facts, step};
+use machine::{Facts, machine};
 
 use super::{gossip_address_refused, is_declared, needs_probe};
 use crate::{
@@ -258,110 +258,73 @@ impl Reason {
 // Rules
 // ---------------------------------------------------------------------------
 
-use Declaration::{Declared, Undeclared};
-use Edit::{Edited, Unedited};
-use Event::{Probe, Reconcile};
-use Gateway::{Known, Unknown};
-use GatewayProbeOutcome::{
-    AddressMissing, AdvertisedCertificateMismatch, CertificateExpired, CertificateNotYetValid, ConnectTimeout,
-    ConnectionFailed, HandshakeTimeout, IdentityMismatch, PinMismatch, PlaintextReachable, PlaintextUnreachable,
-    TlsProtocolError, TrustMaterialInvalid, TrustMaterialMissing, UntrustedIssuer, Verified,
-};
-use Gossip::{Accepted, Refused};
-use GridSitePhase::{Active, Connecting, Discovered, Left, Pending, Unreachable};
-use Signals::{Dialable, Undialable};
+machine! {
+    /// The phase `event` moves a site in `phase` to, given `facts`, and why; `None` when `phase` does not take `event`.
+    pub(super) fn step(&GridSitePhase, Event, Facts) -> Reason;
 
-/// The phase `event` moves a site in `phase` to, given `facts`, and why; `None` when `phase` does not take `event`.
-#[step]
-pub(super) fn step(phase: &GridSitePhase, event: Event, facts: Facts) -> Option<(GridSitePhase, Reason)> {
-    match phase {
-        Pending => match (event, facts) {
-            (
-                Reconcile,
-                Facts {
-                    declaration: Declared,
-                    gateway: Known,
-                    signals: Dialable,
-                    ..
-                },
-            ) => Some((Connecting, Reason::EndpointsDeclared)),
-            (
-                Reconcile,
-                Facts {
-                    declaration: Declared,
-                    gateway: Unknown,
-                    ..
-                },
-            ) => Some((Pending, Reason::GatewayUndeclared)),
-            (
-                Reconcile,
-                Facts {
-                    declaration: Declared, ..
-                },
-            ) => Some((Pending, Reason::SignalsAddressMissing)),
-            (Reconcile, _) => Some((Pending, Reason::AwaitingDiscovery)),
-            (Probe(_), _) => None,
-        },
+    state Pending:
+        on Reconcile:
+            declaration Declared, gateway Known, signals Dialable => Connecting, EndpointsDeclared
+            declaration Declared, gateway Unknown    => stay, GatewayUndeclared
+            declaration Declared                     => stay, SignalsAddressMissing
+            otherwise                                => stay, AwaitingDiscovery
+        on Probe                                     => reject
 
-        Discovered => match (event, facts) {
-            (Reconcile, Facts { gossip: Refused, .. }) => Some((Discovered, Reason::GossipedAddressRefused)),
-            (Reconcile, Facts { gateway: Known, .. }) => Some((Connecting, Reason::GatewayAddressKnown)),
-            (Reconcile, _) => Some((Discovered, Reason::GatewayNotAnnounced)),
-            (Probe(_), _) => None,
-        },
+    state Discovered:
+        on Reconcile:
+            gossip Refused                           => stay, GossipedAddressRefused
+            gateway Known                            => Connecting, GatewayAddressKnown
+            otherwise                                => stay, GatewayNotAnnounced
+        on Probe                                     => reject
 
-        Connecting => match (event, facts) {
-            (Reconcile, _) => None,
-            (Probe(_), Facts { gossip: Refused, .. }) => Some((Discovered, Reason::GossipedAddressRefused)),
-            (Probe(Verified), _) => Some((Active, Reason::TlsVerified)),
-            (Probe(AdvertisedCertificateMismatch), _) => Some((Active, Reason::AdvertisedCertMismatch)),
-            (Probe(AddressMissing), _) => Some((Connecting, Reason::NoGatewayAddress)),
-            (Probe(ConnectTimeout), _) => Some((Connecting, Reason::ConnectTimeout)),
-            (Probe(ConnectionFailed), _) => Some((Connecting, Reason::ConnectionFailed)),
-            (Probe(PlaintextUnreachable), _) => Some((Connecting, Reason::PlaintextUnreachable)),
-            (Probe(PlaintextReachable), _) => Some((Connecting, Reason::IdentityVerificationRequired)),
-            (Probe(HandshakeTimeout), _) => Some((Connecting, Reason::HandshakeTimeout)),
-            (Probe(TrustMaterialMissing), _) => Some((Connecting, Reason::TrustMaterialMissing)),
-            (Probe(TrustMaterialInvalid), _) => Some((Connecting, Reason::TrustMaterialInvalid)),
-            (Probe(TlsProtocolError), _) => Some((Connecting, Reason::TlsProtocolError)),
-            (Probe(UntrustedIssuer), _) => Some((Connecting, Reason::UntrustedIssuer)),
-            (Probe(IdentityMismatch), _) => Some((Connecting, Reason::IdentityMismatch)),
-            (Probe(CertificateExpired), _) => Some((Connecting, Reason::CertificateExpired)),
-            (Probe(CertificateNotYetValid), _) => Some((Connecting, Reason::CertificateNotYetValid)),
-            (Probe(PinMismatch), _) => Some((Connecting, Reason::PinMismatch)),
-        },
+    state Connecting:
+        on Reconcile                                 => reject
+        on Probe(GatewayProbeOutcome):
+            gossip Refused                           => Discovered, GossipedAddressRefused
+            Verified                                 => Active, TlsVerified
+            AdvertisedCertificateMismatch            => Active, AdvertisedCertMismatch
+            AddressMissing                           => Connecting, NoGatewayAddress
+            ConnectTimeout                           => Connecting, ConnectTimeout
+            ConnectionFailed                         => Connecting, ConnectionFailed
+            PlaintextUnreachable                     => Connecting, PlaintextUnreachable
+            PlaintextReachable                       => Connecting, IdentityVerificationRequired
+            HandshakeTimeout                         => Connecting, HandshakeTimeout
+            TrustMaterialMissing                     => Connecting, TrustMaterialMissing
+            TrustMaterialInvalid                     => Connecting, TrustMaterialInvalid
+            TlsProtocolError                         => Connecting, TlsProtocolError
+            UntrustedIssuer                          => Connecting, UntrustedIssuer
+            IdentityMismatch                         => Connecting, IdentityMismatch
+            CertificateExpired                       => Connecting, CertificateExpired
+            CertificateNotYetValid                   => Connecting, CertificateNotYetValid
+            PinMismatch                              => Connecting, PinMismatch
 
-        Active | Unreachable => match (event, facts) {
-            (Reconcile, _) => None,
-            (Probe(_), Facts { gossip: Refused, .. }) => Some((Discovered, Reason::GossipedAddressRefused)),
-            (Probe(Verified), _) => Some((Active, Reason::TlsVerified)),
-            (Probe(AdvertisedCertificateMismatch), _) => Some((Active, Reason::AdvertisedCertMismatch)),
+    state Active | Unreachable:
+        on Reconcile                                 => reject
+        on Probe(GatewayProbeOutcome):
+            gossip Refused                           => Discovered, GossipedAddressRefused
+            Verified                                 => Active, TlsVerified
+            AdvertisedCertificateMismatch            => Active, AdvertisedCertMismatch
             // Unreachable keeps a verified spec routable, so an unverified edit cannot hold it.
-            (
-                Probe(AddressMissing | ConnectTimeout | ConnectionFailed | PlaintextUnreachable),
-                Facts { edit: Edited, .. },
-            ) => Some((Connecting, Reason::SpecUnverified)),
-            (Probe(AddressMissing), _) => Some((Unreachable, Reason::NoGatewayAddress)),
-            (Probe(ConnectTimeout), _) => Some((Unreachable, Reason::ConnectTimeout)),
-            (Probe(ConnectionFailed), _) => Some((Unreachable, Reason::ConnectionFailed)),
-            (Probe(PlaintextUnreachable), _) => Some((Unreachable, Reason::PlaintextUnreachable)),
-            (Probe(PlaintextReachable), _) => Some((Connecting, Reason::IdentityVerificationRequired)),
-            (Probe(HandshakeTimeout), _) => Some((Connecting, Reason::HandshakeTimeout)),
-            (Probe(TrustMaterialMissing), _) => Some((Connecting, Reason::TrustMaterialMissing)),
-            (Probe(TrustMaterialInvalid), _) => Some((Connecting, Reason::TrustMaterialInvalid)),
-            (Probe(TlsProtocolError), _) => Some((Connecting, Reason::TlsProtocolError)),
-            (Probe(UntrustedIssuer), _) => Some((Connecting, Reason::UntrustedIssuer)),
-            (Probe(IdentityMismatch), _) => Some((Connecting, Reason::IdentityMismatch)),
-            (Probe(CertificateExpired), _) => Some((Connecting, Reason::CertificateExpired)),
-            (Probe(CertificateNotYetValid), _) => Some((Connecting, Reason::CertificateNotYetValid)),
-            (Probe(PinMismatch), _) => Some((Connecting, Reason::PinMismatch)),
-        },
+            AddressMissing | ConnectTimeout | ConnectionFailed | PlaintextUnreachable, edit Edited
+                                                     => Connecting, SpecUnverified
+            AddressMissing                           => Unreachable, NoGatewayAddress
+            ConnectTimeout                           => Unreachable, ConnectTimeout
+            ConnectionFailed                         => Unreachable, ConnectionFailed
+            PlaintextUnreachable                     => Unreachable, PlaintextUnreachable
+            PlaintextReachable                       => Connecting, IdentityVerificationRequired
+            HandshakeTimeout                         => Connecting, HandshakeTimeout
+            TrustMaterialMissing                     => Connecting, TrustMaterialMissing
+            TrustMaterialInvalid                     => Connecting, TrustMaterialInvalid
+            TlsProtocolError                         => Connecting, TlsProtocolError
+            UntrustedIssuer                          => Connecting, UntrustedIssuer
+            IdentityMismatch                         => Connecting, IdentityMismatch
+            CertificateExpired                       => Connecting, CertificateExpired
+            CertificateNotYetValid                   => Connecting, CertificateNotYetValid
+            PinMismatch                              => Connecting, PinMismatch
 
-        Left => match event {
-            Reconcile => Some((Left, Reason::Left)),
-            Probe(_) => None,
-        },
-    }
+    state Left:
+        on Reconcile                                 => stay, Left
+        on Probe                                     => reject
 }
 
 // ---------------------------------------------------------------------------
@@ -382,19 +345,23 @@ pub(super) fn facts(site: &GridSite, membership: Membership) -> Facts {
         .is_some_and(|status| status.observed_generation != site.metadata.generation.unwrap_or(0));
 
     Facts {
-        declaration: if declared { Declared } else { Undeclared },
-        gateway: if has_gateway { Known } else { Unknown },
-        signals: if site.signals_endpoint(None).is_some() {
-            Dialable
+        declaration: if declared {
+            Declaration::Declared
         } else {
-            Undialable
+            Declaration::Undeclared
+        },
+        gateway: if has_gateway { Gateway::Known } else { Gateway::Unknown },
+        signals: if site.signals_endpoint(None).is_some() {
+            Signals::Dialable
+        } else {
+            Signals::Undialable
         },
         gossip: if gossip_address_refused(site) {
-            Refused
+            Gossip::Refused
         } else {
-            Accepted
+            Gossip::Accepted
         },
-        edit: if edited { Edited } else { Unedited },
+        edit: if edited { Edit::Edited } else { Edit::Unedited },
     }
 }
 
@@ -403,10 +370,10 @@ pub(super) fn facts(site: &GridSite, membership: Membership) -> Facts {
 /// A probed phase takes the probe's `outcome`; none means no address to probe.
 pub(super) fn event(phase: &GridSitePhase, outcome: Option<&GatewayProbeOutcome>) -> Event {
     if !needs_probe(phase) {
-        return Reconcile;
+        return Event::Reconcile;
     }
 
-    Probe(outcome.cloned().unwrap_or(AddressMissing))
+    Event::Probe(outcome.cloned().unwrap_or(GatewayProbeOutcome::AddressMissing))
 }
 
 #[cfg(test)]
