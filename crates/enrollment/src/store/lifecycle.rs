@@ -29,29 +29,32 @@ mod tests;
 pub(super) struct Key([u8; 32]);
 
 /// Whether the token may enroll a name whose enrollment was deleted.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) enum OptIn {
     /// `allow_deleted_name` is set.
     Allows,
 
     /// It is not.
+    #[default]
     Refuses,
 }
 
 /// What the caller's `sign` closure returned.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) enum Sign {
     /// A certificate.
     Signed,
 
     /// An error, e.g. the key does not match the invite.
+    #[default]
     Failed,
 }
 
 /// Whether the key the event would certify is in the enrolled-key history.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) enum History {
     /// Never enrolled, under any name.
+    #[default]
     New,
 
     /// Enrolled before, under this or another name.
@@ -70,9 +73,10 @@ pub(super) mod token {
     use super::{History, OptIn, Sign, name::Name};
 
     /// Where a token is. Its row is fixed at mint; only the spender is written later.
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     pub(super) enum Token {
         /// No row: never minted, revoked, or forfeited.
+        #[default]
         Absent,
 
         /// A row, not redeemed, `expires_at` ahead of the clock.
@@ -103,7 +107,9 @@ pub(super) mod token {
     }
 
     /// What the rules read besides the token.
-    #[derive(Clone, Copy, Debug, Facts)]
+    ///
+    /// An event sets the facts its rules read; the defaults fill the others.
+    #[derive(Clone, Copy, Debug, Default, Facts)]
     pub(super) struct Facts {
         /// The state of the name the token pins.
         pub(super) name: Name,
@@ -131,29 +137,32 @@ pub(super) mod token {
     }
 
     /// Whether another token pins the same name.
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     pub(super) enum Pin {
         /// Another `Live` token pins it.
         Outstanding,
 
         /// None does.
+        #[default]
         Clear,
     }
 
     /// Whether another token has the same digest.
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     pub(super) enum Digest {
         /// Some token row holds it.
         InUse,
 
         /// None does.
+        #[default]
         Unused,
     }
 
     /// Whether the minted `expires_at` is ahead of the clock.
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     pub(super) enum Expiry {
         /// Ahead.
+        #[default]
         Ahead,
 
         /// Behind: mint does not refuse it.
@@ -161,12 +170,13 @@ pub(super) mod token {
     }
 
     /// Whether a mint of a held identifier repeats the held token.
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     pub(super) enum Retry {
         /// Every field equals the held row's.
         Same,
 
         /// Some field differs.
+        #[default]
         Changed,
     }
 
@@ -295,9 +305,10 @@ pub(super) mod name {
     use super::{History, Key, OffsetDateTime, OptIn, Sign, token::Token};
 
     /// Where a name is.
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     pub(in crate::store) enum Name {
         /// No record, never deleted.
+        #[default]
         Free,
 
         /// No record, deleted before.
@@ -413,7 +424,9 @@ pub(super) mod name {
     }
 
     /// What the rules read besides the name and the event.
-    #[derive(Clone, Copy, Debug, Facts)]
+    ///
+    /// An event sets the facts its rules read; the defaults fill the others.
+    #[derive(Clone, Copy, Debug, Default, Facts)]
     pub(super) struct Facts {
         /// Redeem: the state of the presented token.
         pub(super) token: Token,
@@ -444,7 +457,7 @@ pub(super) mod name {
     }
 
     /// Which of the record's keys the presented leaf certifies; the first that applies.
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     pub(super) enum ConnectsWith {
         /// The current key.
         Current,
@@ -453,11 +466,12 @@ pub(super) mod name {
         Previous,
 
         /// Neither.
+        #[default]
         Stray,
     }
 
     /// Which key the request asks for; the first that applies.
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     pub(super) enum AsksFor {
         /// The key it connected with.
         SameKey,
@@ -469,16 +483,18 @@ pub(super) mod name {
         Previous,
 
         /// Any other.
+        #[default]
         Other,
     }
 
     /// The presented leaf's `notBefore` against the record, with `RECORD_SKEW` of slack.
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     pub(super) enum Leaf {
         /// Before `epoch_at`: from an enrollment a recovery replaced.
         BeforeEpoch,
 
         /// Between `epoch_at` and `recorded_at`.
+        #[default]
         Within,
 
         /// After `recorded_at`: the database was restored.
@@ -486,7 +502,7 @@ pub(super) mod name {
     }
 
     /// The seed's generation against the one the record applied.
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     pub(super) enum SeedAge {
         /// Lower: a rollback or a replay.
         Older,
@@ -495,16 +511,18 @@ pub(super) mod name {
         Same,
 
         /// Higher, or the record applied none.
+        #[default]
         Newer,
     }
 
     /// Whether the record holds the seed's key.
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
     pub(super) enum SeedKey {
         /// As its current or its previous key.
         Known,
 
         /// As neither.
+        #[default]
         Unknown,
     }
 

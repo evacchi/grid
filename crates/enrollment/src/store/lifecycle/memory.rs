@@ -27,7 +27,9 @@ impl Inner {
             digest: if in_use { Digest::InUse } else { Digest::Unused },
             expiry: if ahead { Expiry::Ahead } else { Expiry::Behind },
             retry: if same { Retry::Same } else { Retry::Changed },
-            ..token_facts(self.name(&new.site_name), opt_in(new.allow_deleted_name))
+            name: self.name(&new.site_name),
+            opt_in: opt_in(new.allow_deleted_name),
+            ..token::Facts::default()
         };
 
         let next = token::step(&state(row, now), token::Event::Mint, facts).ok_or_else(untaken)?;
@@ -65,7 +67,9 @@ impl Inner {
             let facts = token::Facts {
                 sign: signed,
                 history,
-                ..token_facts(name, opt_in)
+                name,
+                opt_in,
+                ..token::Facts::default()
             };
             token::step(&token, token::Event::Redeem(id), facts).ok_or_else(untaken)
         };
@@ -92,7 +96,7 @@ impl Inner {
             opt_in,
             sign: Sign::Signed,
             history,
-            ..run::name_facts()
+            ..name::Facts::default()
         };
         let next_name = name::step(&name, event, facts).ok_or_else(untaken)?;
 
@@ -106,9 +110,8 @@ impl Inner {
 
     /// Revoke a token.
     pub(in crate::store) fn revoke(&mut self, token_id: Uuid, now: OffsetDateTime) -> Result<(), StoreError> {
-        let facts = token_facts(name::Name::Free, OptIn::Refuses);
         let token = state(self.tokens.get(&token_id), now);
-        let next = token::step(&token, token::Event::Revoke, facts).ok_or_else(untaken)?;
+        let next = token::step(&token, token::Event::Revoke, token::Facts::default()).ok_or_else(untaken)?;
 
         self.keep(token_id, next.state);
         if next.reason != token::Reason::Revoked {
@@ -144,7 +147,8 @@ impl Inner {
 
     /// Delete a name's record.
     pub(in crate::store) fn delete(&mut self, site_name: &str) -> Result<(), StoreError> {
-        let next = name::step(&self.name(site_name), name::Event::Delete, run::name_facts()).ok_or_else(untaken)?;
+        let next =
+            name::step(&self.name(site_name), name::Event::Delete, name::Facts::default()).ok_or_else(untaken)?;
 
         self.put(site_name, next.state);
         if next.reason != name::Reason::Removed {
@@ -222,20 +226,6 @@ fn state(row: Option<&TokenRow>, now: OffsetDateTime) -> token::Token {
         token::Token::Live
     } else {
         token::Token::Expired
-    }
-}
-
-/// Facts for an event that reads only these; an event sets the others its rules read.
-fn token_facts(name: name::Name, opt_in: OptIn) -> token::Facts {
-    token::Facts {
-        name,
-        opt_in,
-        pin: Pin::Clear,
-        digest: Digest::Unused,
-        expiry: Expiry::Ahead,
-        retry: Retry::Changed,
-        sign: Sign::Failed,
-        history: History::New,
     }
 }
 

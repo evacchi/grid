@@ -16,9 +16,8 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::{
-    History, Key, OptIn, Sign,
+    History, Key, Sign,
     name::{self, AsksFor, ConnectsWith, Leaf, SeedAge, SeedKey},
-    token::Token,
 };
 use crate::store::{
     EnrollmentRecord, Held, Issued, Refusal, RenewAction, Renewal, Renewed, SeedRecord, Seeded, StoreError,
@@ -179,21 +178,6 @@ impl name::Name {
     }
 }
 
-/// Facts for an event that reads none; an event sets those its rules read.
-pub(super) fn name_facts() -> name::Facts {
-    name::Facts {
-        token: Token::Absent,
-        opt_in: OptIn::Refuses,
-        sign: Sign::Failed,
-        history: History::New,
-        connects_with: ConnectsWith::Stray,
-        asks_for: AsksFor::Other,
-        leaf: Leaf::Within,
-        seed_age: SeedAge::Newer,
-        seed_key: SeedKey::Unknown,
-    }
-}
-
 /// The rules answered in a way the store has no result for: a bug, not a refusal.
 pub(super) fn untaken() -> StoreError {
     StoreError::Backend("the lifecycle rules do not cover this request".to_owned())
@@ -207,7 +191,7 @@ fn malformed() -> StoreError {
 /// What the renew rules read, but for signing and the enrolled history.
 fn renew_facts(before: &name::Name, (presented, requested): (Key, Key), not_before: OffsetDateTime) -> name::Facts {
     let Some(record) = before.record() else {
-        return name_facts();
+        return name::Facts::default();
     };
 
     name::Facts {
@@ -227,14 +211,14 @@ fn renew_facts(before: &name::Name, (presented, requested): (Key, Key), not_befo
             from if from > record.recorded_at.saturating_add(RECORD_SKEW) => Leaf::AfterRecord,
             _ => Leaf::Within,
         },
-        ..name_facts()
+        ..name::Facts::default()
     }
 }
 
 /// What the seed rules read.
 fn seed_facts(before: &name::Name, (key, generation): (Key, u64)) -> name::Facts {
     let Some(record) = before.record() else {
-        return name_facts();
+        return name::Facts::default();
     };
     let known = key == record.current || Some(key) == record.previous;
 
@@ -246,7 +230,7 @@ fn seed_facts(before: &name::Name, (key, generation): (Key, u64)) -> name::Facts
             Ordering::Less => SeedAge::Newer,
         },
         seed_key: if known { SeedKey::Known } else { SeedKey::Unknown },
-        ..name_facts()
+        ..name::Facts::default()
     }
 }
 
