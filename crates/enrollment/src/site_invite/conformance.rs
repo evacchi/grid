@@ -231,12 +231,15 @@ fn writes_minting(write: &status_harness::Write) -> bool {
         .is_some_and(|conditions| conditions.iter().any(|condition| condition["reason"] == "Minting"))
 }
 
+/// The other token's identifier.
+const PINNED: uuid::Uuid = uuid::Uuid::from_u128(1);
+
 /// Mint another live token pinning `site-d`, so the invite's own mint is refused.
 async fn pin_site_d(ctx: &Context) {
     ctx.state
         .store
         .mint_site_token(crate::store::NewSiteToken {
-            token_id: None,
+            token_id: Some(PINNED),
             token_sha256: "1".repeat(64),
             public_key_sha256: None,
             site_name: "site-d".to_owned(),
@@ -290,4 +293,118 @@ async fn a_redeemed_invite_is_terminal_and_writes_nothing_more() {
     let written = api.writes().len();
     drop(rounds(&api, &ctx, 3).await);
     assert_eq!(api.writes().len(), written, "a redeemed invite is not reconciled again");
+}
+
+/// Move the checkpoint Secret's expiry into the past.
+fn lapse(api: &FakeApi) {
+    api.edit(SECRET, false, |secret| {
+        secret["metadata"]["annotations"][super::EXPIRES_AT] = "2020-01-01T00:00:00Z".into();
+    });
+}
+
+/// Revoke the invite's token in the store, as a grid-admin would.
+async fn revoke(api: &FakeApi, ctx: &Context) {
+    let id = api.observe(PATH).expect("invite stored").field("tokenId").to_owned();
+    ctx.state
+        .store
+        .revoke_site_token(uuid::Uuid::parse_str(&id).expect("token id"))
+        .await
+        .expect("token revokes");
+}
+
+/// The conditions of an invite whose token can no longer be presented, `issued` naming why.
+fn retired(reason: &'static str, issued: &'static str) -> [(&'static str, &'static str, &'static str); 7] {
+    [
+        ("Minted", "True", "Minted"),
+        ("Redeemed", "False", reason),
+        ("Issued", "False", issued),
+        ("Available", "False", reason),
+        ("Progressing", "False", "AsExpected"),
+        ("Degraded", "False", "AsExpected"),
+        ("Ready", "False", reason),
+    ]
+}
+
+/// The next round reads `expected`, drops the Secret, and is the last to write.
+async fn retires(api: &FakeApi, ctx: &Arc<Context>, expected: &[(&'static str, &'static str, &'static str)]) {
+    let after = rounds(api, ctx, 1).await;
+    status_harness::diff::status_matches(after.first().expect("one round"), expected).expect("a retired invite");
+    assert!(api.get(SECRET).is_none(), "a retired invite drops its token Secret");
+
+    let written = api.writes().len();
+    drop(rounds(api, ctx, 2).await);
+    assert_eq!(api.writes().len(), written, "a retired invite is not reconciled again");
+}
+
+#[tokio::test]
+async fn an_expired_invite_is_terminal_and_revokes_its_token() {
+    let (api, ctx) = seeded();
+    drop(rounds(&api, &ctx, 2).await);
+    let id = api.observe(PATH).expect("invite stored").field("tokenId").to_owned();
+    lapse(&api);
+
+    retires(&api, &ctx, &retired("Expired", "Expired")).await;
+    let row = ctx
+        .state
+        .store
+        .redeemed_enrollment(uuid::Uuid::parse_str(&id).expect("token id"))
+        .await;
+    assert!(
+        matches!(row, Err(crate::StoreError::NotFound)),
+        "the store drops the expired token: {row:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_revoked_token_reads_revoked() {
+    let (api, ctx) = seeded();
+    drop(rounds(&api, &ctx, 2).await);
+    revoke(&api, &ctx).await;
+
+    retires(&api, &ctx, &retired("Revoked", "InviteRevoked")).await;
+}
+
+#[tokio::test]
+async fn a_revoked_token_past_its_expiry_reads_expired() {
+    let (api, ctx) = seeded();
+    drop(rounds(&api, &ctx, 2).await);
+    revoke(&api, &ctx).await;
+    lapse(&api);
+
+    retires(&api, &ctx, &retired("Expired", "Expired")).await;
+}
+
+#[tokio::test]
+async fn a_deleted_secret_revokes_the_token() {
+    let (api, ctx) = seeded();
+    drop(rounds(&api, &ctx, 2).await);
+    api.remove(SECRET);
+
+    retires(&api, &ctx, &retired("Revoked", "InviteRevoked")).await;
+    pin_site_d(&ctx).await;
+}
+
+#[tokio::test]
+async fn an_invite_restarted_before_its_mint_mints() {
+    let (api, ctx) = seeded();
+    pin_site_d(&ctx).await;
+    drop(round(&api, &ctx).await);
+    let invite: SiteInvite = serde_json::from_value(api.get(PATH).expect("invite stored")).expect("invite parses");
+    let refused = reconcile(Arc::new(invite), Arc::clone(&ctx)).await;
+    assert!(refused.is_err(), "the name is pinned by another token");
+
+    ctx.state
+        .store
+        .revoke_site_token(PINNED)
+        .await
+        .expect("the other token revokes");
+    let after = rounds(&api, &ctx, 1).await;
+    let ready = after
+        .first()
+        .and_then(|observed| observed.condition("Ready"))
+        .expect("Ready");
+    assert_eq!(
+        ready["reason"], "Ready",
+        "a missing row reads as not minted, not revoked"
+    );
 }
