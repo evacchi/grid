@@ -14,12 +14,9 @@
 //!
 //! The token machine in `store::lifecycle` says what the store's row does meanwhile.
 
-use machine::{Facts, step};
+use machine::{Facts, machine};
 
-use super::{
-    InviteState::{self, Expired, Pending, Ready, Redeemed, Refused, Revoked},
-    MintRefusal,
-};
+use super::{InviteState, MintRefusal};
 
 // ---------------------------------------------------------------------------
 // Inputs
@@ -84,11 +81,6 @@ pub(super) enum TokenSecret {
     Gone,
 }
 
-use Event::{MintRefused, Minted, Reconcile};
-use Lifetime::Over;
-use TokenRow::{Missing, Spent};
-use TokenSecret::Gone;
-
 // ---------------------------------------------------------------------------
 // Reasons
 // ---------------------------------------------------------------------------
@@ -125,31 +117,35 @@ pub(super) enum Reason {
 // Rules
 // ---------------------------------------------------------------------------
 
-/// The state `event` moves an invite in `state` to, given `facts`, and why; `None` when `state` does not take `event`.
-#[step]
-pub(super) fn step(state: InviteState, event: Event, facts: Facts) -> Option<(InviteState, Reason)> {
-    match state {
-        Pending | Refused(_) => match (event, facts) {
-            (Reconcile, Facts { token_row: Spent, .. }) => Some((Redeemed, Reason::TokenSpent)),
-            (Reconcile, Facts { lifetime: Over, .. }) => Some((Expired, Reason::LifetimeOver)),
-            (Reconcile, Facts { token_secret: Gone, .. }) => Some((Revoked, Reason::SecretGone)),
+machine! {
+    /// The state `event` moves an invite in `state` to, given `facts`, and why; `None` when `state` does not take `event`.
+    pub(super) fn step(InviteState, Event, Facts) -> Reason;
+
+    state Pending | Refused(MintRefusal):
+        on Reconcile:
+            token_row Spent       => Redeemed, TokenSpent
+            lifetime Over         => Expired, LifetimeOver
+            token_secret Gone     => Revoked, SecretGone
             // A missing row is expected here: the mint is still to come.
-            (Reconcile, _) => Some((Pending, Reason::Minting)),
-            (Minted, _) => Some((Ready, Reason::TokenMinted)),
-            (MintRefused(refusal), _) => Some((Refused(refusal), Reason::StoreRefused)),
-        },
+            otherwise             => Pending, Minting
+        on Minted                 => Ready, TokenMinted
+        on MintRefused            => Refused, StoreRefused
 
-        Ready => match (event, facts) {
-            (Reconcile, Facts { token_row: Spent, .. }) => Some((Redeemed, Reason::TokenSpent)),
-            (Reconcile, Facts { lifetime: Over, .. }) => Some((Expired, Reason::LifetimeOver)),
-            (Reconcile, Facts { token_secret: Gone, .. }) => Some((Revoked, Reason::SecretGone)),
-            (Reconcile, Facts { token_row: Missing, .. }) => Some((Revoked, Reason::RowGone)),
-            (Reconcile, _) => Some((Ready, Reason::Usable)),
-            (Minted, _) => Some((Ready, Reason::TokenMinted)),
-            // The row vanished between the read and the mint, and another token took the name.
-            (MintRefused(refusal), _) => Some((Refused(refusal), Reason::StoreRefused)),
-        },
+    state Ready:
+        on Reconcile:
+            token_row Spent       => Redeemed, TokenSpent
+            lifetime Over         => Expired, LifetimeOver
+            token_secret Gone     => Revoked, SecretGone
+            token_row Missing     => Revoked, RowGone
+            otherwise             => stay, Usable
+        on Minted                 => stay, TokenMinted
+        // The row vanished between the read and the mint, and another token took the name.
+        on MintRefused            => Refused, StoreRefused
 
-        Expired | Redeemed | Revoked => None,
-    }
+    state Expired | Redeemed | Revoked:
+        on Reconcile              => reject
+        on Minted                 => reject
+        on MintRefused            => reject
+
+    result StoreRefused = event
 }
