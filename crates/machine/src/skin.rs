@@ -429,6 +429,7 @@ pub(crate) fn expand(machine: &Machine) -> syn::Result<TokenStream> {
 
     Ok(quote! {
         #(#attrs)*
+        #[allow(clippy::rest_pat_in_fully_bound_structs, reason = "the macro cannot see how many facts there are")]
         #[::machine::step]
         #vis fn #name(state: &#state, event: #event, facts: #facts) -> Option<Transition<#state, #reason>> {
             match #states {
@@ -784,6 +785,7 @@ mod tests {
                 previous = Some(old.current)
         });
         let expected = quote! {
+            #[allow(clippy::rest_pat_in_fully_bound_structs, reason = "the macro cannot see how many facts there are")]
             #[::machine::step]
             fn step(state: &Name, event: Event, facts: Facts) -> Option<Transition<Name, Reason>> {
                 match state {
@@ -851,6 +853,7 @@ mod tests {
         assert_eq!(
             lowered,
             Ok(quote! {
+                #[allow(clippy::rest_pat_in_fully_bound_structs, reason = "the macro cannot see how many facts there are")]
                 #[::machine::step]
                 fn step(state: &Phase, event: Event, facts: Facts) -> Option<Transition<Phase, Reason>> {
                     match state { #active #lost }
