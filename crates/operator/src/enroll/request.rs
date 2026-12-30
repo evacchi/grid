@@ -15,7 +15,7 @@
 //! answer is known. A process that dies while `Sent` or `Resent` therefore reads back
 //! `Unanswered`, and sends the same request again.
 
-use machine::{Facts, step};
+use machine::{Facts, machine};
 
 // ---------------------------------------------------------------------------
 // States
@@ -132,13 +132,6 @@ pub(super) enum Certificate {
     Expired,
 }
 
-use Answer::{Lost, NotDelivered, Refused, TokenRefused};
-use Certificate::Expired;
-use Event::{Read, Send};
-use Key::Foreign;
-use MadeFor::Another;
-use Request::{Absent, Issued, Kept, Resent, Sent, Unanswered};
-
 // ---------------------------------------------------------------------------
 // Reasons
 // ---------------------------------------------------------------------------
@@ -184,57 +177,57 @@ pub(super) enum Reason {
 // Rules
 // ---------------------------------------------------------------------------
 
-/// The state `event` moves `state` to, given `facts`, and why; `None` when it does not take `event`.
-#[step]
-pub(super) fn step(state: Request, event: Event, facts: Facts) -> Option<(Request, Reason)> {
-    match state {
-        Absent => None,
+machine! {
+    /// The state `event` moves `state` to, given `facts`, and why; `None` when it does not take `event`.
+    pub(super) fn step(Request, Event, Facts) -> Reason;
 
-        Kept => match (event, facts) {
-            (Read, Facts { made_for: Another, .. }) => Some((Absent, Reason::MadeForAnother)),
-            (Read, Facts { key: Foreign, .. }) => Some((Absent, Reason::KeyForeign)),
-            (Read, _) => Some((Kept, Reason::Resumed)),
-            (Send, _) => Some((Sent, Reason::FirstSend)),
-            (Event::Answer(_), _) => None,
-        },
+    state Absent:
+        on Read                     => reject
+        on Send                     => reject
+        on Answer                   => reject
 
-        Sent => match event {
-            Event::Answer(Answer::Certificate) => Some((Issued, Reason::Issued)),
-            Event::Answer(TokenRefused | Refused) => Some((Kept, Reason::Refused)),
-            Event::Answer(Lost) => Some((Unanswered, Reason::AnswerLost)),
-            Event::Answer(NotDelivered) => Some((Kept, Reason::NotDelivered)),
-            Read | Send => None,
-        },
+    state Kept:
+        on Read:
+            made_for Another        => Absent, MadeForAnother
+            key Foreign             => Absent, KeyForeign
+            otherwise               => stay, Resumed
+        on Send                     => Sent, FirstSend
+        on Answer                   => reject
 
-        Unanswered => match (event, facts) {
-            (Read, Facts { made_for: Another, .. }) => Some((Absent, Reason::MadeForAnother)),
-            (Read, Facts { key: Foreign, .. }) => Some((Absent, Reason::KeyForeign)),
-            (Read, _) => Some((Unanswered, Reason::Resumed)),
-            (Send, _) => Some((Resent, Reason::SentAgain)),
-            (Event::Answer(_), _) => None,
-        },
+    state Sent:
+        on Read                     => reject
+        on Send                     => reject
+        on Answer(Answer):
+            Certificate             => Issued, Issued
+            TokenRefused | Refused  => Kept, Refused
+            Lost                    => Unanswered, AnswerLost
+            NotDelivered            => Kept, NotDelivered
 
-        // The lost answer may still be out there: only a definite one settles it.
-        Resent => match event {
-            Event::Answer(Answer::Certificate) => Some((Issued, Reason::Issued)),
-            Event::Answer(TokenRefused) => Some((Unanswered, Reason::MaybeSpent)),
-            Event::Answer(Refused) => Some((Kept, Reason::Refused)),
-            Event::Answer(Lost) => Some((Unanswered, Reason::AnswerLost)),
-            Event::Answer(NotDelivered) => Some((Unanswered, Reason::NotDelivered)),
-            Read | Send => None,
-        },
+    state Unanswered:
+        on Read:
+            made_for Another        => Absent, MadeForAnother
+            key Foreign             => Absent, KeyForeign
+            otherwise               => stay, Resumed
+        on Send                     => Resent, SentAgain
+        on Answer                   => reject
 
-        Issued => match (event, facts) {
-            (Read, Facts { made_for: Another, .. }) => Some((Absent, Reason::MadeForAnother)),
-            (Read, Facts { key: Foreign, .. }) => Some((Absent, Reason::KeyForeign)),
-            (
-                Read,
-                Facts {
-                    certificate: Expired, ..
-                },
-            ) => Some((Absent, Reason::CertificateExpired)),
-            (Read, _) => Some((Issued, Reason::Resumed)),
-            (Send | Event::Answer(_), _) => None,
-        },
-    }
+    // The lost answer may still be out there: only a definite one settles it.
+    state Resent:
+        on Read                     => reject
+        on Send                     => reject
+        on Answer(Answer):
+            Certificate             => Issued, Issued
+            TokenRefused            => Unanswered, MaybeSpent
+            Refused                 => Kept, Refused
+            Lost                    => Unanswered, AnswerLost
+            NotDelivered            => Unanswered, NotDelivered
+
+    state Issued:
+        on Read:
+            made_for Another        => Absent, MadeForAnother
+            key Foreign             => Absent, KeyForeign
+            certificate Expired     => Absent, CertificateExpired
+            otherwise               => stay, Resumed
+        on Send                     => reject
+        on Answer                   => reject
 }
