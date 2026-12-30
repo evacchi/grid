@@ -185,7 +185,10 @@
 //!     current: 2,
 //!     previous: Some(1),
 //! });
-//! assert_eq!(step(&held, Event::Rotate(2)).map(|next| next.state), Some(rotated));
+//! assert_eq!(
+//!     step(&held, Event::Rotate(2)).map(|next| next.state),
+//!     Some(rotated)
+//! );
 //! assert!(step(&rotated, Event::Enroll(3)).is_none());
 //! ```
 

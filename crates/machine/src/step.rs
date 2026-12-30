@@ -27,6 +27,15 @@
 //!     Freeze => to(Frozen(*record), Reason::Forked),
 //! }
 //! ```
+//!
+//! A nested `match` may also name that binding, so a rule can read the data:
+//!
+//! ```text
+//! Seed(seed) => match (record, facts) {
+//!     (Record { origin: Invite, .. }, _) => to(Held(*record), Reason::NotReserved),
+//!     (_, Facts { age: Older, .. }) => to(Held(*record), Reason::SeedOlder),
+//! }
+//! ```
 
 use proc_macro2::{Span, TokenStream};
 use quote::{ToTokens as _, quote};
@@ -43,8 +52,11 @@ const ANY: &str = "any";
 /// Row text for facts an arm does not constrain.
 const OTHERWISE: &str = "otherwise";
 
-/// The patterns an arm's enclosing matches put on each parameter.
-type Context = [Option<Pat>; 3];
+/// The slot of [`Context`] for a binding of the state's data.
+const DATA: usize = 3;
+
+/// The patterns an arm's enclosing matches put on each parameter, then on the state's data.
+type Context = [Option<Pat>; 4];
 
 /// One rule as the table shows it.
 struct Row {
@@ -84,7 +96,7 @@ pub(crate) fn expand(function: &ItemFn) -> syn::Result<TokenStream> {
         edges: Vec::new(),
         rejects: false,
     };
-    walker.walk(body, &[None, None, None])?;
+    walker.walk(body, &[None, None, None, None])?;
 
     let vis = &function.vis;
     let reject = walker.rejects.then(|| {
@@ -219,7 +231,7 @@ impl Walker<'_> {
         Ok(())
     }
 
-    /// The roles a scrutinee names: one parameter, or a tuple of them.
+    /// The roles a scrutinee names: one parameter or state-data binding, or a tuple of them.
     fn scrutinee(&self, expr: &Expr) -> syn::Result<Vec<usize>> {
         let elements: Vec<&Expr> = if let Expr::Tuple(tuple) = expr {
             tuple.elems.iter().collect()
@@ -236,6 +248,7 @@ impl Walker<'_> {
                 self.params
                     .iter()
                     .position(|param| path.path.is_ident(param))
+                    .or_else(|| path.path.get_ident().map(|_binding| DATA))
                     .ok_or_else(|| syn::Error::new(element.span(), "match on the step's parameters"))
             })
             .collect()
@@ -281,11 +294,7 @@ impl Walker<'_> {
             self.push(Row {
                 from: from.clone(),
                 on,
-                when: context
-                    .get(2)
-                    .and_then(Option::as_ref)
-                    .and_then(pattern_text)
-                    .unwrap_or_else(|| OTHERWISE.to_owned()),
+                when: conditions(context).unwrap_or_else(|| OTHERWISE.to_owned()),
                 to: to.clone(),
                 data: data.clone(),
                 reason,
@@ -316,16 +325,23 @@ impl Walker<'_> {
     /// Add the Mermaid edge for an arm from `state`.
     fn edge(&mut self, state: &str, context: &Context, to: &str) {
         let on = text(context.get(1));
-        let when = context
-            .get(2)
-            .and_then(Option::as_ref)
-            .and_then(pattern_text)
-            .map_or_else(String::new, |when| format!(" when {when}"));
+        let when = conditions(context).map_or_else(String::new, |when| format!(" when {when}"));
         let line = format!("    {state} --> {to}: {on}{when}");
         if !self.edges.contains(&line) {
             self.edges.push(line);
         }
     }
+}
+
+/// What an arm requires of the state's data and the facts; `None` when it constrains neither.
+fn conditions(context: &Context) -> Option<String> {
+    let parts: Vec<String> = [context.get(DATA), context.get(2)]
+        .into_iter()
+        .flatten()
+        .filter_map(|slot| slot.as_ref().and_then(pattern_text))
+        .collect();
+
+    (!parts.is_empty()).then(|| parts.join(", "))
 }
 
 /// The variant a `to` call names, and the data it carries as written.
@@ -334,12 +350,7 @@ impl Walker<'_> {
 ///
 /// A target that is not `Variant` or `Variant(data, ..)`, or data that is not pure.
 fn next_state(target: &Expr) -> syn::Result<(String, String)> {
-    let error = || {
-        syn::Error::new(
-            target.span(),
-            "the next state is a variant, or a variant with its data",
-        )
-    };
+    let error = || syn::Error::new(target.span(), "the next state is a variant, or a variant with its data");
     if let Expr::Path(variant) = target {
         return Ok((last_segment(&variant.path), String::new()));
     }
@@ -418,6 +429,10 @@ fn bind(context: &Context, roles: &[usize], pat: &Pat) -> syn::Result<Context> {
         (1, single) => vec![single],
         (_, Pat::Tuple(tuple)) if tuple.elems.len() == roles.len() => tuple.elems.iter().collect(),
         (_, Pat::Wild(_)) => return Ok(inner),
+        // rustfmt writes an all-wildcard tuple as `(..)`.
+        (_, Pat::Tuple(tuple)) if matches!(tuple.elems.first(), Some(Pat::Rest(_))) && tuple.elems.len() == 1 => {
+            return Ok(inner);
+        },
         (_, other) => return Err(syn::Error::new(other.span(), "match each scrutinee element")),
     };
 
@@ -678,6 +693,26 @@ mod tests {
         });
 
         assert_eq!(error, None, "data built from the arguments expands");
+    }
+
+    #[test]
+    fn a_rule_may_read_the_state_data() {
+        let error = error(quote! {
+            fn step(name: &Name, event: Event, facts: Facts) -> Option<Transition<Name, Reason>> {
+                match name {
+                    Held(record) => match event {
+                        Seed => match (record, facts) {
+                            (Record { origin: Invite, .. }, _) => to(Held(*record), Reason::NotReserved),
+                            (_, Facts { age: Older, .. }) => to(Held(*record), Reason::SeedOlder),
+                            (..) => to(Frozen(*record), Reason::Reset),
+                        },
+                    },
+                    _ => reject(),
+                }
+            }
+        });
+
+        assert_eq!(error, None, "a nested match names the state's binding");
     }
 
     #[test]
