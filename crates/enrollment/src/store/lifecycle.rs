@@ -183,7 +183,6 @@ pub(super) mod token {
 
     /// What a token event did.
     #[derive(Clone, Copy, Debug, Eq, PartialEq, Reason)]
-    #[reason(error = StoreError)]
     pub(super) enum Reason {
         /// `Ok(token_id)`, a new row.
         Minted,
@@ -201,39 +200,48 @@ pub(super) mod token {
         Lapsed,
 
         /// An enrollment holds the name.
-        #[reason(error = StoreError::NameTaken)]
         NameTaken,
 
         /// The name's enrollment was deleted, and the token does not opt in to it.
-        #[reason(error = StoreError::NameDeleted)]
         NameDeleted,
 
         /// Another live token pins the name.
-        #[reason(error = StoreError::TokenOutstanding)]
         TokenOutstanding,
 
         /// Another token has the digest.
-        #[reason(error = StoreError::Backend("site token digest is already in use".to_owned()))]
         DigestInUse,
 
         /// A different token has the identifier.
-        #[reason(error = StoreError::Backend("site token id is already in use".to_owned()))]
         IdInUse,
 
         /// The token is missing, spent or expired; the caller cannot tell which.
-        #[reason(error = StoreError::TokenInvalid)]
         TokenInvalid,
 
         /// The signed key was enrolled before, under this or another name.
-        #[reason(error = StoreError::KeyReused)]
         KeyReused,
 
         /// Whatever `sign` returned: `KeyMismatch` or `Backend`.
         SignFailed,
 
         /// No token to revoke.
-        #[reason(error = StoreError::NotFound)]
         NotFound,
+    }
+
+    impl Reason {
+        /// The error the store's caller gets; `None` when the reason is not a refusal, or `sign` gave its own.
+        pub(super) fn error(self) -> Option<StoreError> {
+            match self {
+                Self::NameTaken => Some(StoreError::NameTaken),
+                Self::NameDeleted => Some(StoreError::NameDeleted),
+                Self::TokenOutstanding => Some(StoreError::TokenOutstanding),
+                Self::DigestInUse => Some(StoreError::Backend("site token digest is already in use".to_owned())),
+                Self::IdInUse => Some(StoreError::Backend("site token id is already in use".to_owned())),
+                Self::TokenInvalid => Some(StoreError::TokenInvalid),
+                Self::KeyReused => Some(StoreError::KeyReused),
+                Self::NotFound => Some(StoreError::NotFound),
+                Self::Minted | Self::Retried | Self::Redeemed | Self::Revoked | Self::Lapsed | Self::SignFailed => None,
+            }
+        }
     }
 
     machine! {
@@ -523,9 +531,8 @@ pub(super) mod name {
         Unknown,
     }
 
-    /// What a name event did; the errors are those of a renewal.
+    /// What a name event did.
     #[derive(Clone, Copy, Debug, Eq, PartialEq, Reason)]
-    #[reason(error = Refusal)]
     pub(super) enum Reason {
         /// `Ok((enrollment_id, issued))`, a new record.
         Redeemed,
@@ -567,34 +574,57 @@ pub(super) mod name {
         NameDeleted,
 
         /// The key was enrolled before. A redeem reports the token's reason.
-        #[reason(error = Refusal::KeyReused)]
         KeyReused,
 
         /// Whatever `sign` returned.
         SignFailed,
 
         /// No record to renew.
-        #[reason(error = Refusal::UnknownSite)]
         UnknownSite,
 
         /// A second holder of the identity appeared: the record is now frozen.
-        #[reason(error = Refusal::Forked)]
         Forked,
 
         /// An earlier fork froze the record.
-        #[reason(error = Refusal::Frozen)]
         Frozen,
 
         /// The presented leaf is from before this incarnation of the record.
-        #[reason(error = Refusal::Superseded)]
         Superseded,
 
         /// The presented leaf is newer than the record, as after a restored database.
-        #[reason(error = Refusal::RecordBehind)]
         RecordBehind,
 
         /// `StoreError::NotFound`.
         NotFound,
+    }
+
+    impl Reason {
+        /// Why a renewal was refused; `None` when it was not, or `sign` gave its own error.
+        pub(super) fn refusal(self) -> Option<Refusal> {
+            match self {
+                Self::UnknownSite => Some(Refusal::UnknownSite),
+                Self::KeyReused => Some(Refusal::KeyReused),
+                Self::Forked => Some(Refusal::Forked),
+                Self::Frozen => Some(Refusal::Frozen),
+                Self::Superseded => Some(Refusal::Superseded),
+                Self::RecordBehind => Some(Refusal::RecordBehind),
+                Self::Rotated
+                | Self::Resigned
+                | Self::SignFailed
+                | Self::Redeemed
+                | Self::Registered
+                | Self::Reset
+                | Self::Acknowledged
+                | Self::SeedUnchanged
+                | Self::SeedOlder
+                | Self::NotReserved
+                | Self::Removed
+                | Self::TokenInvalid
+                | Self::NameTaken
+                | Self::NameDeleted
+                | Self::NotFound => None,
+            }
+        }
     }
 
     machine! {

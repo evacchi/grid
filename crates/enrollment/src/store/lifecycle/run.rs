@@ -60,7 +60,7 @@ where
     let answer = if unsigned.reason == name::Reason::SignFailed {
         sign()
     } else {
-        Err(unsigned.reason.error().map_or_else(untaken, StoreError::from))
+        Err(unsigned.reason.refusal().map_or_else(untaken, StoreError::from))
     };
     let issued = match answer {
         Ok(issued) => issued,
@@ -78,7 +78,7 @@ where
     } else if signed.reason == name::Reason::Resigned {
         RenewAction::Resign
     } else {
-        return Err(signed.reason.error().map_or_else(untaken, StoreError::from));
+        return Err(signed.reason.refusal().map_or_else(untaken, StoreError::from));
     };
     let record = before.record().ok_or_else(untaken)?;
 
