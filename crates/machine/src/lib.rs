@@ -15,7 +15,8 @@
 //!
 //! rustc already checks that the rules cover every case. The attribute adds what it does
 //! not: no rule is unreachable, no guard hides a case, and no arm calls out, so the step
-//! reads nothing but its arguments. It leaves the function as written.
+//! reads nothing but its arguments. It leaves the function as written, and generates beside it,
+//! under `cfg(test)`, `table()`, every rule, and `MERMAID`, a state diagram.
 //!
 //! ```
 //! use machine::{Facts, step};
@@ -96,6 +97,8 @@
 mod facts;
 /// `#[step]`.
 mod step;
+/// What `#[step]` generates for tests.
+mod table;
 
 use proc_macro::TokenStream;
 

@@ -411,7 +411,9 @@ pub(super) fn event(phase: &GridSitePhase, outcome: Option<&GatewayProbeOutcome>
 
 #[cfg(test)]
 mod tests {
-    use super::{Declaration, Edit, Event, Facts, Gateway, Gossip, Reason, Signals, event, step};
+    use std::fmt::Write as _;
+
+    use super::{Declaration, Edit, Event, Facts, Gateway, Gossip, MERMAID, Signals, event, step, table};
     use crate::{
         controller::grid_site::needs_probe,
         crd::grid_site::GridSitePhase,
@@ -492,6 +494,33 @@ mod tests {
     }
 
     #[test]
+    fn the_docs_show_the_table() {
+        let docs = std::fs::read_to_string(DOCS).unwrap_or_default();
+        let (before, rest) = docs.split_once(BEGIN).unwrap_or_default();
+        let (generated, after) = rest.split_once(END).unwrap_or_default();
+        let rendered = format!("\n{}", render());
+        if std::env::var_os("MACHINE_SNAPSHOT").is_some() {
+            let updated = format!("{before}{BEGIN}{rendered}{END}{after}");
+            std::fs::write(DOCS, updated).unwrap_or_else(|_| std::process::abort());
+            return;
+        }
+
+        assert_eq!(
+            generated, rendered,
+            "rerun with MACHINE_SNAPSHOT=1 to regenerate {DOCS}"
+        );
+    }
+
+    #[test]
+    fn every_reason_is_documented() {
+        let docs = std::fs::read_to_string(DOCS).unwrap_or_default();
+        for row in table() {
+            let code = row.reason.code();
+            assert!(docs.contains(&format!("| `{code}` |")), "{code} has no row in {DOCS}");
+        }
+    }
+
+    #[test]
     fn messages_are_bounded_and_carry_no_secret_markers() {
         let forbidden = [
             "BEGIN CERTIFICATE",
@@ -500,7 +529,8 @@ mod tests {
             "Bearer ",
             "-----",
         ];
-        for reason in REASONS {
+        for row in table() {
+            let reason = row.reason;
             let message = reason.message();
             assert!(
                 message.chars().count() <= MAX_STATUS_MESSAGE_LEN,
@@ -533,35 +563,6 @@ mod tests {
         GridSitePhase::Unreachable,
     ];
 
-    /// Every `Reason`.
-    const REASONS: [Reason; 25] = [
-        Reason::EndpointsDeclared,
-        Reason::GatewayUndeclared,
-        Reason::SignalsAddressMissing,
-        Reason::AwaitingDiscovery,
-        Reason::GossipedAddressRefused,
-        Reason::GatewayAddressKnown,
-        Reason::GatewayNotAnnounced,
-        Reason::Left,
-        Reason::SpecUnverified,
-        Reason::TlsVerified,
-        Reason::AdvertisedCertMismatch,
-        Reason::NoGatewayAddress,
-        Reason::ConnectTimeout,
-        Reason::ConnectionFailed,
-        Reason::PlaintextUnreachable,
-        Reason::IdentityVerificationRequired,
-        Reason::HandshakeTimeout,
-        Reason::TrustMaterialMissing,
-        Reason::TrustMaterialInvalid,
-        Reason::TlsProtocolError,
-        Reason::UntrustedIssuer,
-        Reason::IdentityMismatch,
-        Reason::CertificateExpired,
-        Reason::CertificateNotYetValid,
-        Reason::PinMismatch,
-    ];
-
     /// An unedited site with nothing declared.
     const PLAIN: Facts = Facts {
         declaration: Declaration::Undeclared,
@@ -575,5 +576,36 @@ mod tests {
     fn probed(phase: &GridSitePhase, outcome: &GatewayProbeOutcome) -> (GridSitePhase, &'static str) {
         let (next, reason) = step(phase, event(phase, Some(outcome)), PLAIN).unwrap_or_else(|| std::process::abort());
         (next, reason.code())
+    }
+
+    /// The reference page that shows the lifecycle.
+    const DOCS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/reference/crds.md");
+
+    /// Opens the generated section of [`DOCS`].
+    const BEGIN: &str = "<!-- BEGIN generated: grid_site lifecycle -->";
+
+    /// Closes the generated section of [`DOCS`].
+    const END: &str = "<!-- END generated: grid_site lifecycle -->";
+
+    /// The rule table as Markdown, then the Mermaid diagram.
+    fn render() -> String {
+        let mut text = String::from("| From | On | When | To | Reason | Message |\n|---|---|---|---|---|---|\n");
+        for row in table() {
+            writeln!(
+                text,
+                "| {} | `{}` | {} | {} | `{}` | {} |",
+                row.from.join(", "),
+                row.on,
+                row.when,
+                row.to,
+                row.reason.code(),
+                row.reason.message()
+            )
+            .unwrap_or_else(|_| std::process::abort());
+        }
+        text.push_str("\n```mermaid\n");
+        text.push_str(MERMAID);
+        text.push_str("```\n");
+        text
     }
 }

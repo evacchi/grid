@@ -11,7 +11,9 @@ use proc_macro2::TokenStream;
 use quote::{quote, quote_spanned};
 use syn::{Expr, ExprCall, ExprMatch, ExprTuple, FnArg, ItemFn, Type, spanned::Spanned as _};
 
-/// Expand `#[step]` on `function`: the function itself, once checked.
+use crate::table;
+
+/// Expand `#[step]` on `function`: the function itself, once checked, and its table.
 ///
 /// # Errors
 ///
@@ -22,12 +24,14 @@ pub(crate) fn expand(function: &ItemFn) -> syn::Result<TokenStream> {
     };
     rules(body)?;
     let named = facts(function).map(named);
+    let table = table::expand(function, body)?;
 
     Ok(quote! {
         #[deny(unreachable_patterns)]
         #function
 
         #named
+        #table
     })
 }
 
@@ -117,7 +121,7 @@ fn rule(body: &Expr) -> syn::Result<()> {
 }
 
 /// The tuple in `Some((State, Reason))` or `(State, Reason)`.
-fn accepted(body: &Expr) -> Option<&ExprTuple> {
+pub(crate) fn accepted(body: &Expr) -> Option<&ExprTuple> {
     if let Expr::Tuple(tuple) = body {
         return Some(tuple);
     }
@@ -133,7 +137,7 @@ fn accepted(body: &Expr) -> Option<&ExprTuple> {
 }
 
 /// The next state and the reason of a move.
-fn parts(tuple: &ExprTuple) -> Option<(&Expr, &Expr)> {
+pub(crate) fn parts(tuple: &ExprTuple) -> Option<(&Expr, &Expr)> {
     let mut elements = tuple.elems.iter();
     let (Some(target), Some(reason), None) = (elements.next(), elements.next(), elements.next()) else {
         return None;
@@ -196,7 +200,7 @@ fn constructed(expr: &Expr) -> Option<&ExprCall> {
 }
 
 /// `{ expr }` to `expr`.
-fn unblock(expr: &Expr) -> &Expr {
+pub(crate) fn unblock(expr: &Expr) -> &Expr {
     let Expr::Block(block) = expr else {
         return expr;
     };
