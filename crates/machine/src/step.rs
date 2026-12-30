@@ -113,6 +113,7 @@ pub(crate) fn expand(function: &ItemFn) -> syn::Result<TokenStream> {
             /// The facts derive `Facts`: each field is named after its type.
             const _: () = {
                 /// What facts without the derive resolve to; the derive's own constant wins over it.
+                #[expect(dead_code, reason = "used only when the facts lack the derive")]
                 trait Underived {
                     /// Fails the build with what to add.
                     const NAMED_BY_TYPE: () =
