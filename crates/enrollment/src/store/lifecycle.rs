@@ -184,19 +184,19 @@ pub(super) mod token {
     /// What a token event did.
     #[derive(Clone, Copy, Debug, Eq, PartialEq, Reason)]
     pub(super) enum Reason {
-        /// `Ok(token_id)`, a new row.
+        /// A new token was recorded.
         Minted,
 
-        /// `Ok(token_id)`, the held row unchanged.
+        /// The same mint again: nothing changed.
         Retried,
 
-        /// `Ok((enrollment_id, issued))`.
+        /// A site enrolled with the token.
         Redeemed,
 
-        /// `Ok(())`, the row removed.
+        /// The token was removed.
         Revoked,
 
-        /// No call: the clock passed `expires_at`.
+        /// The token's lifetime ended.
         Lapsed,
 
         /// An enrollment holds the name.
@@ -220,7 +220,7 @@ pub(super) mod token {
         /// The signed key was enrolled before, under this or another name.
         KeyReused,
 
-        /// Whatever `sign` returned: `KeyMismatch` or `Backend`.
+        /// No certificate could be signed.
         SignFailed,
 
         /// No token to revoke.
@@ -534,49 +534,49 @@ pub(super) mod name {
     /// What a name event did.
     #[derive(Clone, Copy, Debug, Eq, PartialEq, Reason)]
     pub(super) enum Reason {
-        /// `Ok((enrollment_id, issued))`, a new record.
+        /// A site enrolled under the name.
         Redeemed,
 
-        /// `Seeded::Registered`, a new reserved record.
+        /// A reserved name got its first record.
         Registered,
 
-        /// `Seeded::Reset`: new key, new epoch, freeze cleared.
+        /// A newer seed replaced the key and cleared any freeze.
         Reset,
 
-        /// `Seeded::Acknowledged`: only the generation is recorded.
+        /// A newer seed for a key already held: only its generation is recorded.
         Acknowledged,
 
-        /// `Seeded::Unchanged`.
+        /// The record already reflects this seed.
         SeedUnchanged,
 
-        /// `Seeded::Older`.
+        /// The seed is older than the one applied.
         SeedOlder,
 
-        /// `Seeded::NotReserved`.
+        /// A record that is not reserved holds the name.
         NotReserved,
 
-        /// `RenewAction::Rotate`: the requested key becomes current.
+        /// The requested key became current.
         Rotated,
 
-        /// `RenewAction::Resign`: only the expiry moves.
+        /// The current key was signed again: only the expiry moved.
         Resigned,
 
-        /// `Ok(())`, the record removed, the name recorded as deleted.
+        /// The record was removed and the name marked deleted.
         Removed,
 
-        /// `StoreError::TokenInvalid`.
+        /// The token is missing, spent or expired.
         TokenInvalid,
 
-        /// `StoreError::NameTaken`.
+        /// An enrollment already holds the name.
         NameTaken,
 
-        /// `StoreError::NameDeleted`.
+        /// The name was deleted, and the token does not opt in to it.
         NameDeleted,
 
-        /// The key was enrolled before. A redeem reports the token's reason.
+        /// The key was enrolled before, under this or another name.
         KeyReused,
 
-        /// Whatever `sign` returned.
+        /// No certificate could be signed.
         SignFailed,
 
         /// No record to renew.
@@ -594,7 +594,7 @@ pub(super) mod name {
         /// The presented leaf is newer than the record, as after a restored database.
         RecordBehind,
 
-        /// `StoreError::NotFound`.
+        /// No enrollment to delete.
         NotFound,
     }
 
