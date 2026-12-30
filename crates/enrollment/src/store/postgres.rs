@@ -9,7 +9,12 @@ use sqlx::{PgPool, Row as _};
 use uuid::Uuid;
 
 use super::{
-    Held, Issued, NewSiteToken, Pin, Refusal, RenewAction, Renewal, Renewed, SeedRecord, Seeded, StoreError, renewal,
+    Issued, NewSiteToken, Pin, Refusal, RenewAction, Renewal, Renewed, SeedRecord, Seeded, StoreError,
+    lifecycle::{
+        History, Key,
+        name::{Name, Origin, Record},
+        run,
+    },
 };
 
 /// The site-token table.
@@ -305,14 +310,12 @@ impl PgStore {
         Ok(inserted.rows_affected() == 1)
     }
 
-    /// The name's record, locked for this transaction, with whether it is reserved.
-    async fn locked(
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-        site_name: &str,
-    ) -> Result<Option<(Held, bool)>, StoreError> {
+    /// The name, its record locked for this transaction. A renewal or a seed treats a
+    /// deleted name as a free one, so the deleted names are not read.
+    async fn locked(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, site_name: &str) -> Result<Name, StoreError> {
         let row = sqlx::query(
             "SELECT id, public_key_sha256, previous_public_key_sha256, frozen_at IS NOT NULL AS frozen,
-                    reserved, seed_generation, epoch_at, COALESCE(renewed_at, issued_at) AS recorded_at
+                    reserved, seed_generation, epoch_at, COALESCE(renewed_at, issued_at) AS recorded_at, not_after
                FROM site_enrollments
               WHERE site_name = $1
                 FOR UPDATE",
@@ -321,12 +324,84 @@ impl PgStore {
         .fetch_optional(&mut **tx)
         .await
         .map_err(backend)?;
-        row.map(|row| Ok::<_, sqlx::Error>((held_from(&row)?, row.try_get("reserved")?)))
-            .transpose()
-            .map_err(backend)
+        row.map_or(Ok(Name::Free), |row| name_from(&row))
     }
 
-    /// Admit a renewal against the name's locked record, sign, and record the new key.
+    /// Whether a key was enrolled before, and the database's clock. Read after
+    /// [`Self::locked`], so a renewal that waited for the row sees what it waited for.
+    async fn history(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        key_sha256: &str,
+    ) -> Result<(History, time::OffsetDateTime), StoreError> {
+        let row = sqlx::query(
+            "SELECT NOW() AS at, EXISTS (SELECT 1 FROM enrolled_keys WHERE public_key_sha256 = $1) AS enrolled",
+        )
+        .bind(key_sha256)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(backend)?;
+        let history = if row.try_get("enrolled").map_err(backend)? {
+            History::Enrolled
+        } else {
+            History::New
+        };
+
+        Ok((history, row.try_get("at").map_err(backend)?))
+    }
+
+    /// Write the record a renewal or a seed left, if it changed.
+    async fn write(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        site_name: &str,
+        (before, after): (&Name, &Name),
+    ) -> Result<(), StoreError> {
+        let Some(record) = after.record() else {
+            return Ok(());
+        };
+        if before == after {
+            return Ok(());
+        }
+
+        let generation = record.generation.map(i64::try_from).transpose().map_err(backend)?;
+        let written = if before.record().is_some() {
+            // `renewed_at` stays unset until the record takes a new key.
+            sqlx::query(
+                "UPDATE site_enrollments
+                    SET public_key_sha256 = $2, previous_public_key_sha256 = $3,
+                        renewed_at = CASE WHEN COALESCE(renewed_at, issued_at) = $4 THEN renewed_at ELSE $4 END,
+                        frozen_at = CASE WHEN $5 THEN COALESCE(frozen_at, NOW()) END,
+                        seed_generation = $6, epoch_at = $7, not_after = $8
+                  WHERE site_name = $1",
+            )
+            .bind(site_name)
+            .bind(record.current.hex())
+            .bind(record.previous.map(Key::hex))
+            .bind(record.recorded_at)
+            .bind(matches!(after, Name::Frozen(_)))
+            .bind(generation)
+            .bind(record.epoch_at)
+            .bind(record.not_after)
+        } else {
+            sqlx::query(
+                "INSERT INTO site_enrollments
+                     (id, site_token_id, site_name, public_key_sha256, spiffe_id, renewed_at, reserved, seed_generation,
+                      epoch_at)
+                 VALUES ($1, NULL, $2, $3, $4, $5, $6, $7, $8)",
+            )
+            .bind(record.id)
+            .bind(site_name)
+            .bind(record.current.hex())
+            .bind(certs::spiffe_id(site_name))
+            .bind(record.recorded_at)
+            .bind(record.origin == Origin::Bootstrap)
+            .bind(generation)
+            .bind(record.epoch_at)
+        };
+        written.execute(&mut **tx).await.map_err(backend)?;
+        Ok(())
+    }
+
+    /// Run a renewal on the name's locked record, and write what the rules leave.
     ///
     /// The row lock serializes renewals of one name, so two retries cannot both rotate.
     /// A fork commits the freeze before it is refused.
@@ -335,104 +410,28 @@ impl PgStore {
         F: FnOnce() -> Result<Issued, StoreError> + Send,
     {
         let mut tx = Box::pin(self.pool.begin()).await.map_err(backend)?;
-        let held = Box::pin(Self::locked(&mut tx, &renewal.site_name))
-            .await?
-            .map(|(held, _)| held);
-        let action = match renewal::decide(held.as_ref(), renewal) {
-            Err(Refusal::Forked) => {
-                sqlx::query("UPDATE site_enrollments SET frozen_at = NOW() WHERE site_name = $1")
-                    .bind(&renewal.site_name)
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(backend)?;
-                tx.commit().await.map_err(backend)?;
-                return Err(Refusal::Forked.into());
-            },
-            decided => decided?,
-        };
-        let Some(held) = held else {
-            return Err(Refusal::UnknownSite.into());
-        };
-        if action == RenewAction::Rotate
-            && !Self::record_key(&mut tx, &renewal.requested_key, &renewal.site_name).await?
-        {
+        let before = Box::pin(Self::locked(&mut tx, &renewal.site_name)).await?;
+        let read = Self::history(&mut tx, &renewal.requested_key).await?;
+        let ran = run::renew(&before, renewal, read, sign)?;
+
+        // Another name may have enrolled the key since it was read; the insert decides.
+        let rotated = matches!(&ran.result, Ok(renewed) if renewed.action == RenewAction::Rotate);
+        if rotated && !Self::record_key(&mut tx, &renewal.requested_key, &renewal.site_name).await? {
             return Err(Refusal::KeyReused.into());
         }
-        let issued = sign()?;
-        if action == RenewAction::Rotate {
-            sqlx::query(
-                "UPDATE site_enrollments
-                    SET public_key_sha256 = $2, previous_public_key_sha256 = $3, renewed_at = NOW()
-                  WHERE site_name = $1",
-            )
-            .bind(&renewal.site_name)
-            .bind(&renewal.requested_key)
-            .bind(&renewal.presented_key)
-            .execute(&mut *tx)
-            .await
-            .map_err(backend)?;
-        }
-        sqlx::query("UPDATE site_enrollments SET not_after = $2 WHERE site_name = $1")
-            .bind(&renewal.site_name)
-            .bind(issued.not_after())
-            .execute(&mut *tx)
-            .await
-            .map_err(backend)?;
+        Box::pin(Self::write(&mut tx, &renewal.site_name, (&before, &ran.after))).await?;
         tx.commit().await.map_err(backend)?;
-        Ok(Renewed {
-            id: held.id,
-            action,
-            replaced_key: held.current_key,
-            issued,
-        })
+        ran.result
     }
 
-    /// Apply a verified seed to a reserved name's locked record.
+    /// Run a verified seed on a reserved name's locked record.
     pub(super) async fn seed_reserved(&self, seed: &SeedRecord) -> Result<Seeded, StoreError> {
         let mut tx = Box::pin(self.pool.begin()).await.map_err(backend)?;
-        let locked = Box::pin(Self::locked(&mut tx, &seed.site_name)).await?;
-        let seeded = renewal::seed_decision(locked.as_ref().map(|(held, reserved)| (held, *reserved)), seed);
-        let generation = i64::try_from(seed.generation).map_err(backend)?;
-        let written = match &seeded {
-            Seeded::Registered => sqlx::query(
-                "INSERT INTO site_enrollments
-                     (id, site_token_id, site_name, public_key_sha256, spiffe_id, renewed_at, reserved, seed_generation,
-                      epoch_at)
-                 VALUES ($1, NULL, $2, $3, $4, NOW(), TRUE, $5, $6)",
-            )
-            .bind(Uuid::new_v4())
-            .bind(&seed.site_name)
-            .bind(&seed.key_sha256)
-            .bind(certs::spiffe_id(&seed.site_name))
-            .bind(generation)
-            .bind(seed.issued_at)
-            .execute(&mut *tx)
-            .await
-            .map(drop),
-            Seeded::Reset { .. } => sqlx::query(
-                "UPDATE site_enrollments
-                    SET public_key_sha256 = $2, previous_public_key_sha256 = NULL, frozen_at = NULL,
-                        seed_generation = $3, renewed_at = NOW(), epoch_at = $4, not_after = NULL
-                  WHERE site_name = $1",
-            )
-            .bind(&seed.site_name)
-            .bind(&seed.key_sha256)
-            .bind(generation)
-            .bind(seed.issued_at)
-            .execute(&mut *tx)
-            .await
-            .map(drop),
-            Seeded::Acknowledged => {
-                sqlx::query("UPDATE site_enrollments SET seed_generation = $2 WHERE site_name = $1")
-                    .bind(&seed.site_name)
-                    .bind(generation)
-                    .execute(&mut *tx)
-                    .await
-                    .map(drop)
-            },
-            Seeded::Unchanged | Seeded::Older | Seeded::NotReserved => Ok(()),
-        };
-        written.map_err(backend)?;
+        let before = Box::pin(Self::locked(&mut tx, &seed.site_name)).await?;
+        let (_history, at) = Self::history(&mut tx, &seed.key_sha256).await?;
+        let (after, seeded) = run::seed(&before, seed, at)?;
+
+        Box::pin(Self::write(&mut tx, &seed.site_name, (&before, &after))).await?;
         if matches!(seeded, Seeded::Registered | Seeded::Reset { .. }) {
             Self::record_key(&mut tx, &seed.key_sha256, &seed.site_name).await?;
         }
@@ -452,16 +451,11 @@ impl PgStore {
         .fetch_optional(&self.pool)
         .await
         .map_err(backend)?;
-        row.map(|row| {
-            Ok::<_, sqlx::Error>(super::EnrollmentRecord {
-                held: held_from(&row)?,
-                reserved: row.try_get("reserved")?,
-                renewed_at: row.try_get("renewed_at")?,
-                not_after: row.try_get("not_after")?,
-            })
-        })
-        .transpose()
-        .map_err(backend)
+        let Some(row) = row else {
+            return Ok(None);
+        };
+
+        Ok(name_from(&row)?.enrollment(row.try_get("renewed_at").map_err(backend)?))
     }
 
     /// Delete a name's record and record the name as deleted, in one statement.
@@ -518,18 +512,30 @@ impl PgStore {
     }
 }
 
-/// The renewal record in a `site_enrollments` row.
-fn held_from(row: &sqlx::postgres::PgRow) -> Result<Held, sqlx::Error> {
-    let generation: Option<i64> = row.try_get("seed_generation")?;
-    Ok(Held {
-        id: row.try_get("id")?,
-        current_key: row.try_get("public_key_sha256")?,
-        previous_key: row.try_get("previous_public_key_sha256")?,
-        recorded_at: row.try_get("recorded_at")?,
-        epoch_at: row.try_get("epoch_at")?,
-        frozen: row.try_get("frozen")?,
-        seed_generation: generation.and_then(|value| u64::try_from(value).ok()),
-    })
+/// The name in a `site_enrollments` row.
+fn name_from(row: &sqlx::postgres::PgRow) -> Result<Name, StoreError> {
+    let current: String = row.try_get("public_key_sha256").map_err(backend)?;
+    let previous: Option<String> = row.try_get("previous_public_key_sha256").map_err(backend)?;
+    let generation: Option<i64> = row.try_get("seed_generation").map_err(backend)?;
+    let record = Record {
+        id: row.try_get("id").map_err(backend)?,
+        origin: if row.try_get("reserved").map_err(backend)? {
+            Origin::Bootstrap
+        } else {
+            Origin::Invite
+        },
+        current: Key::parse(&current)?,
+        previous: previous.as_deref().map(Key::parse).transpose()?,
+        recorded_at: row.try_get("recorded_at").map_err(backend)?,
+        epoch_at: row.try_get("epoch_at").map_err(backend)?,
+        not_after: row.try_get("not_after").map_err(backend)?,
+        generation: generation.and_then(|value| u64::try_from(value).ok()),
+    };
+
+    if row.try_get("frozen").map_err(backend)? {
+        return Ok(Name::Frozen(record));
+    }
+    Ok(Name::Held(record))
 }
 
 /// Wrap any backend failure.

@@ -752,6 +752,71 @@ async fn concurrent_enrollments_of_one_key_leave_one_holder() {
     assert_eq!(enrolled, 1, "exactly one name holds the key");
 }
 
+/// Two names renewing to one key at once: the primary key lets one through, and the loser
+/// keeps the key it had. Each signs only once both have read the key as never enrolled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_renewals_to_one_key_leave_one_holder() {
+    let Some((store, _guard)) = store().await else {
+        return;
+    };
+    let shared = keys()('a');
+    let store = Arc::new(store);
+    let both_read = Arc::new(std::sync::Barrier::new(2));
+    let mut racers = Vec::new();
+    for _ in 0..2 {
+        let (site, own) = (unique("racer"), keys()('b'));
+        Box::pin(enroll_with(&store, &site, &own, false)).await.expect("enroll");
+        let (racing, shared, both_read) = (Arc::clone(&store), shared.clone(), Arc::clone(&both_read));
+        racers.push(tokio::spawn(async move {
+            let request = renewal(&site, &own, &shared);
+            let sign = || {
+                tokio::task::block_in_place(|| both_read.wait());
+                resign(&site)
+            };
+            let result = Box::pin(racing.renew_and_issue(&request, sign)).await;
+            (site, own, result)
+        }));
+    }
+
+    let mut rotated = 0_usize;
+    for racer in racers {
+        let (site, own, result) = racer.await.expect("join");
+        assert!(
+            matches!(result, Ok(_) | Err(StoreError::Refused(enrollment::Refusal::KeyReused))),
+            "a racer wins or finds the key enrolled, got {result:?}"
+        );
+        let record = store.enrollment(&site).await.expect("read").expect("held");
+        let expected = if result.is_ok() { &shared } else { &own };
+        assert_eq!(&record.held.current_key, expected, "a loser keeps its key");
+        rotated = rotated.saturating_add(usize::from(result.is_ok()));
+    }
+    assert_eq!(rotated, 1, "exactly one name holds the key");
+}
+
+/// A fork freezes a record that never renewed, without marking it renewed.
+#[tokio::test]
+async fn a_freeze_does_not_mark_the_record_renewed() {
+    let Some((store, _guard)) = store().await else {
+        return;
+    };
+    let key = keys();
+    let site = unique("site");
+    Box::pin(enroll_with(&store, &site, &key('a'), false))
+        .await
+        .expect("enroll");
+
+    let forked = store
+        .renew_and_issue(&renewal(&site, &key('d'), &key('b')), || resign(&site))
+        .await;
+    assert!(
+        matches!(forked, Err(StoreError::Refused(enrollment::Refusal::Forked))),
+        "{forked:?}"
+    );
+    let record = store.enrollment(&site).await.expect("read").expect("held");
+    assert!(record.held.frozen, "the fork freezes");
+    assert_eq!(record.renewed_at, None, "a freeze takes no new key");
+}
+
 /// A deleted name is refused without the opt-in, at mint and at redeem, and enrolls with it.
 #[tokio::test]
 async fn a_deleted_name_enrolls_again_only_with_the_opt_in() {

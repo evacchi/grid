@@ -12,6 +12,9 @@ use std::{
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use self::lifecycle::{Key, name::Name};
+
+mod lifecycle;
 #[cfg(test)]
 mod lifecycle_model;
 pub mod postgres;
@@ -67,7 +70,7 @@ pub enum StoreError {
 ///
 /// Only the token digest is held. The caller generates the token, keeps it to
 /// hand to the site, and passes its digest here.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewSiteToken {
     /// Identifier selected by a Kubernetes reconciler so it can persist the
     /// token Secret before recording the digest. Ordinary API mints leave this
@@ -375,48 +378,21 @@ struct Inner {
     /// unique constraint). Kept in step with `tokens` on mint and revoke.
     by_digest: HashMap<String, Uuid>,
 
-    /// Names already issued, to the record renewal reads and whether the name is reserved.
-    issued_names: HashMap<String, (Held, bool)>,
-
-    /// When the latest certificate issued for a name expires.
-    not_after: HashMap<String, OffsetDateTime>,
+    /// Every name with a record or a deleted one.
+    names: HashMap<String, Name>,
 
     /// Every key ever enrolled, never removed.
-    enrolled_keys: HashSet<String>,
-
-    /// Names whose enrollment was deleted.
-    deleted_names: HashSet<String>,
+    enrolled_keys: HashSet<Key>,
 
     /// The fingerprint of the grid CA these records belong to.
     ca_fingerprint: Option<String>,
 }
 
-impl Inner {
-    /// Drop a token, as revoke does.
-    fn forget(&mut self, token_id: Uuid) {
-        if let Some(row) = self.tokens.remove(&token_id) {
-            self.by_digest.remove(&row.token_sha256);
-        }
-    }
-}
-
 /// One site token held in memory.
 #[derive(Debug, Clone)]
 struct TokenRow {
-    /// Lowercase hex SHA-256 of the token.
-    token_sha256: String,
-    /// Optional public key constraint carried by the token.
-    public_key_sha256: Option<String>,
-    /// The pinned name.
-    site_name: String,
-    /// The grid the token admits the site to.
-    grid_network_ref: String,
-    /// The operator that issued the token.
-    issued_by: String,
-    /// When the token stops being usable.
-    expires_at: OffsetDateTime,
-    /// Whether it may enroll a deleted name.
-    allow_deleted_name: bool,
+    /// The token as minted, with its identifier.
+    token: NewSiteToken,
     /// The enrollment that spent it, once redeemed.
     redeemed_by: Option<Uuid>,
 }
@@ -456,52 +432,10 @@ impl MemoryStore {
 
     /// Record a token, unless the name is held, deleted without opt-in, or pinned by a live token.
     fn mint_site_token(&self, token: NewSiteToken) -> Result<Uuid, StoreError> {
-        let mut inner = self.inner.lock().map_err(|_poisoned| poisoned())?;
-        let token_id = token.token_id.unwrap_or_else(Uuid::new_v4);
-        if let Some(existing) = inner.tokens.get(&token_id) {
-            return (existing.token_sha256 == token.token_sha256
-                && existing.site_name == token.site_name
-                && existing.grid_network_ref == token.grid_network_ref
-                && existing.issued_by == token.issued_by
-                && existing.public_key_sha256 == token.public_key_sha256
-                && existing.expires_at == token.expires_at
-                && existing.allow_deleted_name == token.allow_deleted_name)
-                .then_some(token_id)
-                .ok_or_else(|| StoreError::Backend("site token id is already in use".to_owned()));
-        }
-        if inner.issued_names.contains_key(&token.site_name) {
-            return Err(StoreError::NameTaken);
-        }
-        if !token.allow_deleted_name && inner.deleted_names.contains(&token.site_name) {
-            return Err(StoreError::NameDeleted);
-        }
-        let now = self.now();
-        if inner
-            .tokens
-            .values()
-            .any(|row| row.site_name == token.site_name && row.redeemed_by.is_none() && row.expires_at > now)
-        {
-            return Err(StoreError::TokenOutstanding);
-        }
-        if inner.by_digest.contains_key(&token.token_sha256) {
-            return Err(StoreError::Backend("site token digest is already in use".to_owned()));
-        }
-        inner.by_digest.insert(token.token_sha256.clone(), token_id);
-        inner.tokens.insert(
-            token_id,
-            TokenRow {
-                token_sha256: token.token_sha256,
-                site_name: token.site_name,
-                grid_network_ref: token.grid_network_ref,
-                issued_by: token.issued_by,
-                public_key_sha256: token.public_key_sha256,
-                expires_at: token.expires_at,
-                allow_deleted_name: token.allow_deleted_name,
-                redeemed_by: None,
-            },
-        );
-        drop(inner);
-        Ok(token_id)
+        self.inner
+            .lock()
+            .map_err(|_poisoned| poisoned())?
+            .mint(token, self.now())
     }
 
     /// Revoke a token that has not been redeemed.
@@ -509,13 +443,10 @@ impl MemoryStore {
     /// A redeemed token's row stays as issuance provenance, matching the Postgres
     /// backend, so an already-redeemed token is reported as not found.
     fn revoke_site_token(&self, token_id: Uuid) -> Result<(), StoreError> {
-        let mut inner = self.inner.lock().map_err(|_poisoned| poisoned())?;
-        let outstanding = inner.tokens.get(&token_id).is_some_and(|row| row.redeemed_by.is_none());
-        if outstanding {
-            inner.forget(token_id);
-        }
-        drop(inner);
-        outstanding.then_some(()).ok_or(StoreError::NotFound)
+        self.inner
+            .lock()
+            .map_err(|_poisoned| poisoned())?
+            .revoke(token_id, self.now())
     }
 
     /// Whether a usable token has this digest, without consuming it.
@@ -526,7 +457,7 @@ impl MemoryStore {
             .by_digest
             .get(token_sha256)
             .and_then(|id| inner.tokens.get(id))
-            .is_some_and(|row| row.redeemed_by.is_none() && row.expires_at > now))
+            .is_some_and(|row| row.redeemed_by.is_none() && row.token.expires_at > now))
     }
 
     /// Return the enrollment that spent this token, if any.
@@ -547,52 +478,10 @@ impl MemoryStore {
     where
         F: FnOnce(&Pin) -> Result<Issued, StoreError>,
     {
-        let mut inner = self.inner.lock().map_err(|_poisoned| poisoned())?;
-
-        let now = self.now();
-        let token_id = inner
-            .by_digest
-            .get(token_sha256)
-            .copied()
-            .ok_or(StoreError::TokenInvalid)?;
-        let (pin, allow_deleted_name) = inner
-            .tokens
-            .get(&token_id)
-            .filter(|row| row.redeemed_by.is_none() && row.expires_at > now)
-            .map(|row| {
-                let pin = Pin {
-                    site_name: row.site_name.clone(),
-                    public_key_sha256: row.public_key_sha256.clone(),
-                };
-                (pin, row.allow_deleted_name)
-            })
-            .ok_or(StoreError::TokenInvalid)?;
-
-        // Sign before anything else, so a signing failure leaves the token unspent.
-        let issued = sign(&pin)?;
-        if inner.issued_names.contains_key(&pin.site_name) {
-            return Err(StoreError::NameTaken);
-        }
-        if !allow_deleted_name && inner.deleted_names.contains(&pin.site_name) {
-            inner.forget(token_id);
-            return Err(StoreError::NameDeleted);
-        }
-        if !inner.enrolled_keys.insert(issued.public_key_sha256.clone()) {
-            return Err(StoreError::KeyReused);
-        }
-
-        let enrollment_id = Uuid::new_v4();
-        if let Some(row) = inner.tokens.get_mut(&token_id) {
-            row.redeemed_by = Some(enrollment_id);
-        }
-        let held = Held::new(enrollment_id, issued.public_key_sha256.clone(), None, now);
-        if let Some(until) = issued.not_after() {
-            inner.not_after.insert(pin.site_name.clone(), until);
-        }
-        inner.issued_names.insert(pin.site_name, (held, false));
-        drop(inner);
-
-        Ok((enrollment_id, issued))
+        self.inner
+            .lock()
+            .map_err(|_poisoned| poisoned())?
+            .redeem(token_sha256, self.now(), sign)
     }
 
     /// Admit a renewal, sign, and record the new key under one lock.
@@ -600,78 +489,27 @@ impl MemoryStore {
     where
         F: FnOnce() -> Result<Issued, StoreError>,
     {
-        let mut guard = self.inner.lock().map_err(|_poisoned| poisoned())?;
-        let inner = &mut *guard;
-        let Some((held, _reserved)) = inner.issued_names.get_mut(&renewal.site_name) else {
-            return Err(Refusal::UnknownSite.into());
-        };
-        let action = match renewal::decide(Some(held), renewal) {
-            Err(Refusal::Forked) => {
-                held.frozen = true;
-                return Err(Refusal::Forked.into());
-            },
-            decided => decided?,
-        };
-        if action == RenewAction::Rotate && inner.enrolled_keys.contains(&renewal.requested_key) {
-            return Err(Refusal::KeyReused.into());
-        }
-        let replaced_key = held.current_key.clone();
-        let issued = sign()?;
-        if action == RenewAction::Rotate {
-            inner.enrolled_keys.insert(renewal.requested_key.clone());
-            held.previous_key = Some(std::mem::replace(&mut held.current_key, renewal.requested_key.clone()));
-            held.recorded_at = self.now();
-        }
-        let id = held.id;
-        if let Some(until) = issued.not_after() {
-            inner.not_after.insert(renewal.site_name.clone(), until);
-        }
-        drop(guard);
-        Ok(Renewed {
-            id,
-            action,
-            replaced_key,
-            issued,
-        })
+        self.inner
+            .lock()
+            .map_err(|_poisoned| poisoned())?
+            .renew(renewal, self.now(), sign)
     }
 
     /// Apply a seed under the lock.
     fn seed_reserved(&self, seed: &SeedRecord) -> Result<Seeded, StoreError> {
-        let mut inner = self.inner.lock().map_err(|_poisoned| poisoned())?;
-        let entry = inner.issued_names.get(&seed.site_name);
-        let seeded = renewal::seed_decision(entry.map(|(held, reserved)| (held, *reserved)), seed);
-        let id = entry.map_or_else(Uuid::new_v4, |(held, _)| held.id);
-        if seeded == Seeded::Acknowledged
-            && let Some((held, _reserved)) = inner.issued_names.get_mut(&seed.site_name)
-        {
-            held.seed_generation = Some(seed.generation);
-        }
-        if matches!(seeded, Seeded::Registered | Seeded::Reset { .. }) {
-            let held = Held {
-                seed_generation: Some(seed.generation),
-                epoch_at: seed.issued_at,
-                ..Held::new(id, seed.key_sha256.clone(), None, self.now())
-            };
-            inner.issued_names.insert(seed.site_name.clone(), (held, true));
-            inner.not_after.remove(&seed.site_name);
-            inner.enrolled_keys.insert(seed.key_sha256.clone());
-        }
-        drop(inner);
-        Ok(seeded)
+        self.inner
+            .lock()
+            .map_err(|_poisoned| poisoned())?
+            .seed(seed, self.now())
     }
 
     /// Read a record under the lock.
     fn enrollment(&self, site_name: &str) -> Result<Option<EnrollmentRecord>, StoreError> {
         let inner = self.inner.lock().map_err(|_poisoned| poisoned())?;
-        Ok(inner
-            .issued_names
-            .get(site_name)
-            .map(|(held, reserved)| EnrollmentRecord {
-                renewed_at: (held.recorded_at > held.epoch_at).then_some(held.recorded_at),
-                not_after: inner.not_after.get(site_name).copied(),
-                held: held.clone(),
-                reserved: *reserved,
-            }))
+        Ok(inner.names.get(site_name).and_then(|name| {
+            let renewed = name.record().filter(|record| record.recorded_at > record.epoch_at);
+            name.enrollment(renewed.map(|record| record.recorded_at))
+        }))
     }
 
     /// Read the recorded CA under the lock.
@@ -697,14 +535,7 @@ impl MemoryStore {
 
     /// Delete a record under the lock.
     fn delete_enrollment(&self, site_name: &str) -> Result<(), StoreError> {
-        let mut inner = self.inner.lock().map_err(|_poisoned| poisoned())?;
-        let removed = inner.issued_names.remove(site_name);
-        inner.not_after.remove(site_name);
-        if removed.is_some() {
-            inner.deleted_names.insert(site_name.to_owned());
-        }
-        drop(inner);
-        removed.map(drop).ok_or(StoreError::NotFound)
+        self.inner.lock().map_err(|_poisoned| poisoned())?.delete(site_name)
     }
 }
 

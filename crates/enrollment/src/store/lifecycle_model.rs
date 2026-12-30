@@ -135,7 +135,8 @@ impl World {
     }
 
     fn record(&self, name: &str) -> Option<(super::Held, bool)> {
-        self.store.snapshot().issued_names.get(name).cloned()
+        let record = self.store.enrollment(name).expect("read a record")?;
+        Some((record.held, record.reserved))
     }
 
     fn frozen(&self, name: &str) -> bool {

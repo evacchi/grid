@@ -1,0 +1,238 @@
+//! Runs every rule on the memory store's state, under the lock its caller holds.
+
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use super::{
+    History, Key, OptIn, Sign, name,
+    run::{self, untaken},
+    token::{self, Digest, Expiry, Pin, Retry},
+};
+use crate::store::{self, Inner, Issued, NewSiteToken, Renewal, Renewed, SeedRecord, Seeded, StoreError, TokenRow};
+
+impl Inner {
+    /// Mint a token.
+    pub(in crate::store) fn mint(&mut self, mut new: NewSiteToken, now: OffsetDateTime) -> Result<Uuid, StoreError> {
+        let token_id = *new.token_id.get_or_insert_with(Uuid::new_v4);
+        let row = self.tokens.get(&token_id);
+        let in_use = self.by_digest.contains_key(&new.token_sha256);
+        let same = row.is_some_and(|row| row.token == new);
+        let ahead = new.expires_at > now;
+        let outstanding = self
+            .tokens
+            .values()
+            .any(|other| other.token.site_name == new.site_name && state(Some(other), now) == token::Token::Live);
+        let facts = token::Facts {
+            pin: if outstanding { Pin::Outstanding } else { Pin::Clear },
+            digest: if in_use { Digest::InUse } else { Digest::Unused },
+            expiry: if ahead { Expiry::Ahead } else { Expiry::Behind },
+            retry: if same { Retry::Same } else { Retry::Changed },
+            name: self.name(&new.site_name),
+            opt_in: opt_in(new.allow_deleted_name),
+            ..token::Facts::default()
+        };
+
+        let (_after, reason) = token::step(&state(row, now), token::Event::Mint, facts).ok_or_else(untaken)?;
+        if reason == token::Reason::Minted {
+            self.insert(token_id, new);
+            return Ok(token_id);
+        }
+        if reason != token::Reason::Retried {
+            return Err(reason.error().unwrap_or_else(untaken));
+        }
+        Ok(token_id)
+    }
+
+    /// Redeem a token: step it and the name it pins together.
+    pub(in crate::store) fn redeem<F>(
+        &mut self,
+        token_sha256: &str,
+        now: OffsetDateTime,
+        sign: F,
+    ) -> Result<(Uuid, Issued), StoreError>
+    where
+        F: FnOnce(&store::Pin) -> Result<Issued, StoreError>,
+    {
+        let token_id = self.by_digest.get(token_sha256).copied().unwrap_or_default();
+        let row = self.tokens.get(&token_id);
+        let token = state(row, now);
+        let opt_in = opt_in(row.is_some_and(|row| row.token.allow_deleted_name));
+        let pin = row.map(|row| store::Pin {
+            site_name: row.token.site_name.clone(),
+            public_key_sha256: row.token.public_key_sha256.clone(),
+        });
+        let name = pin.as_ref().map_or(name::Name::Free, |pin| self.name(&pin.site_name));
+        let id = Uuid::new_v4();
+        let step = |signed, history| {
+            let facts = token::Facts {
+                sign: signed,
+                history,
+                name,
+                opt_in,
+                ..token::Facts::default()
+            };
+            token::step(&token, token::Event::Redeem(id), facts).ok_or_else(untaken)
+        };
+
+        // As in `run`: any answer but `SignFailed` needs no certificate.
+        let (_after, unsigned) = step(Sign::Failed, History::New)?;
+        if unsigned != token::Reason::SignFailed {
+            return Err(unsigned.error().unwrap_or_else(untaken));
+        }
+        let pin = pin.ok_or_else(untaken)?;
+        let issued = sign(&pin)?;
+
+        let key = Key::parse(&issued.public_key_sha256)?;
+        let history = self.history(key);
+        let (next_token, reason) = step(Sign::Signed, history)?;
+        let event = name::Event::Redeem(name::Enrollment {
+            id,
+            key,
+            not_after: issued.not_after(),
+            at: now,
+        });
+        let facts = name::Facts {
+            token,
+            opt_in,
+            sign: Sign::Signed,
+            history,
+            ..name::Facts::default()
+        };
+        let (next_name, _reason) = name::step(&name, event, facts);
+
+        self.put(&pin.site_name, next_name);
+        self.keep(token_id, next_token);
+        if reason != token::Reason::Redeemed {
+            return Err(reason.error().unwrap_or_else(untaken));
+        }
+        Ok((id, issued))
+    }
+
+    /// Revoke a token.
+    pub(in crate::store) fn revoke(&mut self, token_id: Uuid, now: OffsetDateTime) -> Result<(), StoreError> {
+        let token = state(self.tokens.get(&token_id), now);
+        let (after, reason) = token::step(&token, token::Event::Revoke, token::Facts::default()).ok_or_else(untaken)?;
+
+        self.keep(token_id, after);
+        if reason != token::Reason::Revoked {
+            return Err(reason.error().unwrap_or_else(untaken));
+        }
+        Ok(())
+    }
+
+    /// Renew a name's certificate.
+    pub(in crate::store) fn renew<F>(
+        &mut self,
+        renewal: &Renewal,
+        now: OffsetDateTime,
+        sign: F,
+    ) -> Result<Renewed, StoreError>
+    where
+        F: FnOnce() -> Result<Issued, StoreError>,
+    {
+        let history = self.history(Key::parse(&renewal.requested_key)?);
+        let ran = run::renew(&self.name(&renewal.site_name), renewal, (history, now), sign)?;
+
+        self.put(&renewal.site_name, ran.after);
+        ran.result
+    }
+
+    /// Apply a seed to a name.
+    pub(in crate::store) fn seed(&mut self, seed: &SeedRecord, now: OffsetDateTime) -> Result<Seeded, StoreError> {
+        let (after, seeded) = run::seed(&self.name(&seed.site_name), seed, now)?;
+
+        self.put(&seed.site_name, after);
+        Ok(seeded)
+    }
+
+    /// Delete a name's record.
+    pub(in crate::store) fn delete(&mut self, site_name: &str) -> Result<(), StoreError> {
+        let (after, reason) = name::step(&self.name(site_name), name::Event::Delete, name::Facts::default());
+
+        self.put(site_name, after);
+        if reason != name::Reason::Removed {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
+    /// Read a name.
+    fn name(&self, site_name: &str) -> name::Name {
+        self.names.get(site_name).copied().unwrap_or(name::Name::Free)
+    }
+
+    /// Write a name, and its current key to the enrolled history.
+    fn put(&mut self, site_name: &str, name: name::Name) {
+        if let Some(record) = name.record() {
+            self.enrolled_keys.insert(record.current);
+        }
+        // A free name has nothing to keep, and no rule frees a name that had a record.
+        if name != name::Name::Free {
+            self.names.insert(site_name.to_owned(), name);
+        }
+    }
+
+    /// Write what a step changes in a held token: its removal or its spender.
+    fn keep(&mut self, token_id: Uuid, token: token::Token) {
+        match token {
+            token::Token::Absent => self.forget(token_id),
+            token::Token::Live | token::Token::Expired => {},
+            token::Token::Spent(by) => {
+                if let Some(row) = self.tokens.get_mut(&token_id) {
+                    row.redeemed_by = Some(by);
+                }
+            },
+        }
+    }
+
+    /// Drop a token, as revoke does.
+    fn forget(&mut self, token_id: Uuid) {
+        if let Some(row) = self.tokens.remove(&token_id) {
+            self.by_digest.remove(&row.token.token_sha256);
+        }
+    }
+
+    /// Write a new token.
+    fn insert(&mut self, token_id: Uuid, new: NewSiteToken) {
+        self.by_digest.insert(new.token_sha256.clone(), token_id);
+        self.tokens.insert(
+            token_id,
+            TokenRow {
+                token: new,
+                redeemed_by: None,
+            },
+        );
+    }
+
+    /// Whether a key was enrolled before.
+    fn history(&self, key: Key) -> History {
+        let enrolled = self.enrolled_keys.contains(&key);
+        if enrolled { History::Enrolled } else { History::New }
+    }
+}
+
+/// The rules' state for a token row.
+fn state(row: Option<&TokenRow>, now: OffsetDateTime) -> token::Token {
+    let Some(row) = row else {
+        return token::Token::Absent;
+    };
+    if let Some(by) = row.redeemed_by {
+        return token::Token::Spent(by);
+    }
+
+    let live = row.token.expires_at > now;
+    if live {
+        token::Token::Live
+    } else {
+        token::Token::Expired
+    }
+}
+
+/// The rules' reading of `allow_deleted_name`.
+fn opt_in(allow_deleted_name: bool) -> OptIn {
+    if allow_deleted_name {
+        OptIn::Allows
+    } else {
+        OptIn::Refuses
+    }
+}
