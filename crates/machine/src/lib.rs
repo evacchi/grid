@@ -192,11 +192,119 @@
 //! );
 //! assert!(step(&rotated, Event::Enroll(3)).is_none());
 //! ```
+//!
+//! # Rules in words
+//!
+//! `machine!` writes the same step as rules, for a spec people read. The types stay
+//! plain Rust; the macro only spells, and lowers to a `#[step]` function:
+//!
+//! ```
+//! mod site {
+//!     use machine::{Facts, Reason, machine};
+//!
+//!     #[derive(Clone, Copy, Debug, PartialEq)]
+//!     pub struct Record {
+//!         pub current: u8,
+//!         pub previous: Option<u8>,
+//!     }
+//!
+//!     #[derive(Clone, Copy, Debug, PartialEq)]
+//!     pub enum Name {
+//!         Free,
+//!         Held(Record),
+//!     }
+//!
+//!     #[derive(Clone, Copy, Debug)]
+//!     pub struct Request {
+//!         pub key: u8,
+//!     }
+//!
+//!     #[derive(Clone, Copy, Debug)]
+//!     pub enum Event {
+//!         Enroll(Request),
+//!         Rotate(Request),
+//!     }
+//!
+//!     #[derive(Clone, Copy, Debug)]
+//!     pub enum KeyHistory {
+//!         New,
+//!         EnrolledBefore,
+//!     }
+//!
+//!     #[derive(Clone, Copy, Debug, Facts)]
+//!     pub struct Facts {
+//!         pub key_history: KeyHistory,
+//!     }
+//!
+//!     #[derive(Clone, Copy, Debug, PartialEq, Reason)]
+//!     pub enum Reason {
+//!         #[reason(message = "enrolled")]
+//!         Enrolled,
+//!         #[reason(message = "the new key is current")]
+//!         Rotated,
+//!         #[reason(message = "the name is taken")]
+//!         Taken,
+//!         #[reason(message = "the key was enrolled before")]
+//!         KeyReused,
+//!     }
+//!
+//!     machine! {
+//!         /// The state `event` moves `state` to.
+//!         pub fn step(Name, Event, Facts) -> Reason;
+//!
+//!         state Free:
+//!             on Enroll:
+//!                 key_history enrolled_before  => stay, KeyReused
+//!                 otherwise                    => Held, Enrolled
+//!             on Rotate                        => reject
+//!
+//!         state Held(Record):
+//!             on Enroll                        => stay, Taken
+//!             on Rotate:
+//!                 key_history enrolled_before  => stay, KeyReused
+//!                 otherwise                    => Held, Rotated
+//!
+//!         result Enrolled:
+//!             current  = event.key
+//!             previous = None
+//!
+//!         result Rotated:
+//!             current  = event.key
+//!             previous = Some(old.current)
+//!     }
+//! }
+//!
+//! use site::{Event, Facts, KeyHistory, Name, Record, Request, step};
+//!
+//! let held = Name::Held(Record {
+//!     current: 1,
+//!     previous: None,
+//! });
+//! let new = Facts {
+//!     key_history: KeyHistory::New,
+//! };
+//! assert_eq!(
+//!     step(&held, Event::Rotate(Request { key: 2 }), new).map(|next| next.state),
+//!     Some(Name::Held(Record {
+//!         current: 2,
+//!         previous: Some(1)
+//!     }))
+//! );
+//! ```
+//!
+//! - `connects_with current` requires the fact `connects_with` to be `ConnectsWith::Current`. `a | b` allows either
+//!   value, `,` requires both conditions, and `old.origin invite` reads the state's data. The first matching rule wins.
+//! - `stay` keeps the state and its data. `Held, Rotated` moves to `Held`, with the data `result Rotated:` writes; a
+//!   field it does not list keeps its value. `result Redeemed = event` writes all of it at once.
+//! - In a result, `old` is the data before the event and `event` is the event's. No line sees another's effect, so
+//!   their order does not matter.
 
 /// `#[derive(Facts)]`.
 mod facts;
 /// `#[derive(Reason)]`.
 mod reason;
+/// `machine!`.
+mod skin;
 /// `#[step]`.
 mod step;
 
@@ -213,6 +321,15 @@ pub fn step(attr: TokenStream, item: TokenStream) -> TokenStream {
 
     let function = syn::parse_macro_input!(item as syn::ItemFn);
     step::expand(&function)
+        .unwrap_or_else(|error| error.to_compile_error())
+        .into()
+}
+
+/// Write a step's rules in words; see the crate docs.
+#[proc_macro]
+pub fn machine(input: TokenStream) -> TokenStream {
+    let machine = syn::parse_macro_input!(input as skin::Machine);
+    skin::expand(&machine)
         .unwrap_or_else(|error| error.to_compile_error())
         .into()
 }

@@ -1,0 +1,830 @@
+//! `machine!`: a step's rules in words, lowered to a `#[step]` function.
+//!
+//! ```text
+//! state Held(Record):                                Name::Held(old) => match event {
+//!     on Renew:                                          Event::Renew(event) => match facts {
+//!         connects_with stray => stay, Forked                Facts { connects_with: ConnectsWith::Stray { .. }, .. }
+//!                                                                => to(Name::Held(*old), Reason::Forked),
+//!         otherwise => Held, Rotated                         _ => to(Name::Held(Record { current: event.key, ..*old }),
+//!                                                                    Reason::Rotated),
+//!                                                        },
+//!                                                    }
+//! result Rotated:
+//!     current = event.key
+//! ```
+//!
+//! This module only spells: `#[step]` keeps the step pure, and rustc checks that the
+//! rules cover every case. Generated tokens carry the span of the words they come from,
+//! so both report on the rule as written.
+
+use proc_macro2::{Span, TokenStream};
+use quote::{ToTokens as _, quote, quote_spanned};
+use syn::{
+    Attribute, Expr, Ident, Path, Token, Visibility,
+    parse::{Parse, ParseStream},
+    punctuated::Punctuated,
+};
+
+/// The words that open a block; none can name a fact.
+const BLOCKS: [&str; 3] = ["state", "on", "result"];
+
+/// The state's data before the event, in rules and results.
+const OLD: &str = "old";
+
+/// The event's data, in results.
+const EVENT: &str = "event";
+
+/// A whole `machine!`.
+pub(crate) struct Machine {
+    /// Attributes and docs of the step.
+    attrs: Vec<Attribute>,
+
+    /// The step's visibility.
+    vis: Visibility,
+
+    /// The step's name.
+    name: Ident,
+
+    /// The state, event, facts and reason types.
+    types: Types,
+
+    /// One block per state.
+    states: Vec<State>,
+
+    /// What results write.
+    results: Vec<Outcome>,
+}
+
+/// The types a step works on.
+struct Types {
+    /// The state enum.
+    state: Ident,
+
+    /// The event enum.
+    event: Ident,
+
+    /// The facts struct.
+    facts: Ident,
+
+    /// The reason enum.
+    reason: Ident,
+}
+
+/// `state Held(Record):` and its events.
+struct State {
+    /// The variant.
+    name: Ident,
+
+    /// The type of the data it carries.
+    data: Option<Path>,
+
+    /// One block per event.
+    events: Vec<On>,
+}
+
+/// `on Renew:` and its rules, first match wins.
+struct On {
+    /// The variant.
+    event: Ident,
+
+    /// The rules; one without conditions when written `on Renew => ..`.
+    rules: Vec<Rule>,
+}
+
+/// `connects_with current, asks_for previous => stay, KeyReused`.
+struct Rule {
+    /// Where the rule starts: its first word, or `otherwise`.
+    start: Span,
+
+    /// Conditions that must all hold; none for `otherwise`.
+    conditions: Vec<Condition>,
+
+    /// What the rule does.
+    then: Then,
+}
+
+/// `token absent | expired`, or `old.origin invite`.
+struct Condition {
+    /// Whether it reads the state's data, rather than a fact.
+    source: Source,
+
+    /// The field, named after its type.
+    word: Ident,
+
+    /// The variants that satisfy it, in snake case.
+    values: Vec<Ident>,
+}
+
+/// What a condition reads.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Source {
+    /// The facts.
+    Facts,
+
+    /// The state's data.
+    Old,
+}
+
+/// The right-hand side of a rule.
+enum Then {
+    /// `reject`: the state does not take the event.
+    Reject(Span),
+
+    /// `stay, KeyReused`: same state, same data.
+    Stay(Ident),
+
+    /// `Held, Rotated`: this state, with what the result writes.
+    Go(Ident, Ident),
+}
+
+/// `result Rotated:`, the data a result writes.
+struct Outcome {
+    /// The reason.
+    name: Ident,
+
+    /// The data.
+    writes: Writes,
+}
+
+/// The next state's data.
+enum Writes {
+    /// `result Redeemed = event`: all of it.
+    Whole(Box<Expr>),
+
+    /// `field = value` lines: the others keep their value.
+    Fields(Vec<(Ident, Expr)>),
+}
+
+impl Parse for Machine {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let attrs = input.call(Attribute::parse_outer)?;
+        let vis = input.parse()?;
+        input.parse::<Token![fn]>()?;
+        let name = input.parse()?;
+        let types = input.parse()?;
+
+        let mut machine = Self {
+            attrs,
+            vis,
+            name,
+            types,
+            states: Vec::new(),
+            results: Vec::new(),
+        };
+        while !input.is_empty() {
+            if at(input, "state") {
+                machine.states.push(input.parse()?);
+            } else if at(input, "result") {
+                machine.results.push(input.parse()?);
+            } else {
+                return Err(input.error("expected `state Name:` or `result Name:`"));
+            }
+        }
+
+        Ok(machine)
+    }
+}
+
+impl Parse for Types {
+    /// `(State, Event, Facts) -> Reason;`.
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let list;
+        syn::parenthesized!(list in input);
+        let names = Punctuated::<Ident, Token![,]>::parse_terminated(&list)?;
+        input.parse::<Token![->]>()?;
+        let reason: Ident = input.parse()?;
+        input.parse::<Token![;]>()?;
+
+        let mut names = names.into_iter();
+        let (Some(state), Some(event), Some(facts), None) = (names.next(), names.next(), names.next(), names.next())
+        else {
+            return Err(syn::Error::new(
+                reason.span(),
+                "a machine is `fn step(State, Event, Facts) -> Reason;`",
+            ));
+        };
+        Ok(Self {
+            state,
+            event,
+            facts,
+            reason,
+        })
+    }
+}
+
+impl Parse for State {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        input.parse::<Ident>()?;
+        let name = input.parse()?;
+        let data = if input.peek(syn::token::Paren) {
+            let data;
+            syn::parenthesized!(data in input);
+            Some(data.parse()?)
+        } else {
+            None
+        };
+        input.parse::<Token![:]>()?;
+
+        let mut events = Vec::new();
+        while at(input, "on") {
+            events.push(input.parse()?);
+        }
+        if events.is_empty() {
+            return Err(input.error("expected `on Event:`"));
+        }
+        Ok(Self { name, data, events })
+    }
+}
+
+impl Parse for On {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        input.parse::<Ident>()?;
+        let event: Ident = input.parse()?;
+        if input.peek(Token![=>]) {
+            let only = Rule {
+                start: event.span(),
+                conditions: Vec::new(),
+                then: input.parse()?,
+            };
+            return Ok(Self {
+                event,
+                rules: vec![only],
+            });
+        }
+
+        input.parse::<Token![:]>()?;
+        let mut rules = Vec::new();
+        while !input.is_empty() && !BLOCKS.iter().any(|block| at(input, block)) {
+            rules.push(input.parse()?);
+        }
+        Ok(Self { event, rules })
+    }
+}
+
+impl Parse for Rule {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let start = input.span();
+        let mut conditions = Vec::new();
+        if at(input, "otherwise") {
+            input.parse::<Ident>()?;
+        } else {
+            conditions.push(input.parse()?);
+            while input.peek(Token![,]) {
+                input.parse::<Token![,]>()?;
+                conditions.push(input.parse()?);
+            }
+        }
+
+        Ok(Self {
+            start,
+            conditions,
+            then: input.parse()?,
+        })
+    }
+}
+
+impl Parse for Condition {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let source = if at(input, OLD) && input.peek2(Token![.]) {
+            input.parse::<Ident>()?;
+            input.parse::<Token![.]>()?;
+            Source::Old
+        } else {
+            Source::Facts
+        };
+        let word: Ident = input.parse()?;
+        if !input.peek(Ident) {
+            return Err(input.error(format!("expected a value: `{word} some_value`")));
+        }
+
+        let mut values = vec![input.parse()?];
+        while input.peek(Token![|]) {
+            input.parse::<Token![|]>()?;
+            values.push(input.parse()?);
+        }
+        Ok(Self { source, word, values })
+    }
+}
+
+impl Parse for Then {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        input.parse::<Token![=>]>()?;
+        let target: Ident = input.parse()?;
+        if target == "reject" {
+            return Ok(Self::Reject(target.span()));
+        }
+        if !input.peek(Token![,]) {
+            return Err(syn::Error::new(
+                target.span(),
+                "a rule ends in `stay, Reason`, `State, Reason` or `reject`",
+            ));
+        }
+        input.parse::<Token![,]>()?;
+
+        let reason = input.parse()?;
+        if target == "stay" {
+            return Ok(Self::Stay(reason));
+        }
+        Ok(Self::Go(target, reason))
+    }
+}
+
+impl Parse for Outcome {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        input.parse::<Ident>()?;
+        let name = input.parse()?;
+        if input.peek(Token![=]) {
+            input.parse::<Token![=]>()?;
+            let writes = Writes::Whole(Box::new(input.parse()?));
+            return Ok(Self { name, writes });
+        }
+
+        input.parse::<Token![:]>()?;
+        let mut fields = Vec::new();
+        while input.peek(Ident) && input.peek2(Token![=]) {
+            let field = input.parse()?;
+            input.parse::<Token![=]>()?;
+            fields.push((field, input.parse()?));
+        }
+        if fields.is_empty() {
+            return Err(input.error("expected `field = value`"));
+        }
+        Ok(Self {
+            name,
+            writes: Writes::Fields(fields),
+        })
+    }
+}
+
+/// Lower a machine to its `#[step]` function.
+///
+/// # Errors
+///
+/// A state, result or data the rules name but the machine does not declare, or the reverse.
+pub(crate) fn expand(machine: &Machine) -> syn::Result<TokenStream> {
+    for (place, outcome) in machine.results.iter().enumerate() {
+        if machine.results.iter().take(place).any(|seen| seen.name == outcome.name) {
+            return Err(syn::Error::new(outcome.name.span(), "this result is declared twice"));
+        }
+        if !machine.reaches(&outcome.name) {
+            return Err(syn::Error::new(outcome.name.span(), "no rule has this result"));
+        }
+    }
+
+    let arms = machine
+        .states
+        .iter()
+        .map(|state| machine.state(state))
+        .collect::<syn::Result<Vec<_>>>()?;
+    let Machine {
+        attrs,
+        vis,
+        name,
+        types: Types {
+            state,
+            event,
+            facts,
+            reason,
+        },
+        ..
+    } = machine;
+    // A state with no block is reported on the state type.
+    let states = Ident::new("state", state.span());
+
+    Ok(quote! {
+        #(#attrs)*
+        #[::machine::step]
+        #vis fn #name(state: &#state, event: #event, facts: #facts) -> Option<Transition<#state, #reason>> {
+            match #states {
+                #(#arms)*
+            }
+        }
+    })
+}
+
+impl Machine {
+    /// Whether some rule moves to a state with `result`.
+    fn reaches(&self, result: &Ident) -> bool {
+        self.states
+            .iter()
+            .flat_map(|state| &state.events)
+            .flat_map(|on| &on.rules)
+            .any(|rule| matches!(&rule.then, Then::Go(_, reason) | Then::Stay(reason) if reason == result))
+    }
+
+    /// The result block for `reason`, if it writes anything.
+    fn writes(&self, reason: &Ident) -> Option<&Writes> {
+        self.results
+            .iter()
+            .find(|outcome| outcome.name == *reason)
+            .map(|outcome| &outcome.writes)
+    }
+
+    /// One state's arm.
+    fn state(&self, state: &State) -> syn::Result<TokenStream> {
+        let events = state
+            .events
+            .iter()
+            .map(|on| self.on(state, on))
+            .collect::<syn::Result<Vec<_>>>()?;
+        let events = quote! { #(#events)* };
+
+        let (ty, name) = (&self.types.state, &state.name);
+        let pattern = match &state.data {
+            None => quote! { #ty::#name },
+            Some(_) if mentions(&events, OLD) => quote! { #ty::#name(old) },
+            Some(_) => quote! { #ty::#name(_) },
+        };
+        // An event with no block is reported on the state.
+        let event = Ident::new(EVENT, name.span());
+
+        Ok(quote! { #pattern => match #event { #events }, })
+    }
+
+    /// One event's arm.
+    fn on(&self, state: &State, on: &On) -> syn::Result<TokenStream> {
+        let reads_old = on
+            .rules
+            .iter()
+            .flat_map(|rule| &rule.conditions)
+            .any(|condition| condition.source == Source::Old);
+        let rules = on
+            .rules
+            .iter()
+            .map(|rule| {
+                let pattern = self.pattern(state, rule, reads_old)?;
+                let then = self.then(state, &rule.then)?;
+                Ok(quote! { #pattern => #then, })
+            })
+            .collect::<syn::Result<Vec<_>>>()?;
+
+        // Cases no rule covers are reported on the event.
+        let facts = Ident::new("facts", on.event.span());
+        let body = match on.rules.as_slice() {
+            [only] if only.conditions.is_empty() => self.then(state, &only.then)?,
+            _ if reads_old => quote! { match (old, #facts) { #(#rules)* } },
+            _ => quote! { match #facts { #(#rules)* } },
+        };
+
+        let (ty, name) = (&self.types.event, &on.event);
+        let used = on
+            .rules
+            .iter()
+            .filter_map(|rule| match &rule.then {
+                Then::Go(_, reason) => self.writes(reason),
+                Then::Stay(_) | Then::Reject(_) => None,
+            })
+            .any(Writes::read_event);
+        let pattern = if used {
+            quote! { #ty::#name(event) }
+        } else {
+            quote! { #ty::#name { .. } }
+        };
+        Ok(quote! { #pattern => #body, })
+    }
+
+    /// A rule's conditions as a pattern on the facts, or on the state's data and the facts.
+    fn pattern(&self, state: &State, rule: &Rule, reads_old: bool) -> syn::Result<TokenStream> {
+        let facts = &self.types.facts;
+        let facts = fields(&facts.to_token_stream(), rule, Source::Facts);
+        if !reads_old {
+            return Ok(facts);
+        }
+
+        let Some(data) = &state.data else {
+            return Err(syn::Error::new(rule.start, format!("`{}` carries no data", state.name)));
+        };
+        let old = fields(&data.to_token_stream(), rule, Source::Old);
+        Ok(quote_spanned! {rule.start=> (#old, #facts) })
+    }
+
+    /// What a rule does, as a `to` or `reject` call.
+    fn then(&self, state: &State, then: &Then) -> syn::Result<TokenStream> {
+        let (ty, reasons) = (&self.types.state, &self.types.reason);
+        let (target, reason) = match then {
+            Then::Reject(span) => return Ok(quote_spanned! {*span=> reject() }),
+            Then::Stay(reason) => {
+                if self.writes(reason).is_some() {
+                    return Err(syn::Error::new(
+                        reason.span(),
+                        format!(
+                            "`stay` changes nothing, but `{reason}` writes data; name the state: `{}, {reason}`",
+                            state.name
+                        ),
+                    ));
+                }
+                (&state.name, reason)
+            },
+            Then::Go(target, reason) => (target, reason),
+        };
+        let Some(next) = self.states.iter().find(|known| known.name == *target) else {
+            return Err(syn::Error::new(target.span(), "no `state` block has this name"));
+        };
+
+        let data = self.data(state, next, (target, reason))?;
+        let carried = data.map(|data| quote! { (#data) });
+        // A misspelled name is reported on the rule alone, not from the header down to it.
+        let ty = Ident::new(&ty.to_string(), target.span());
+        let reasons = Ident::new(&reasons.to_string(), reason.span());
+        Ok(quote! { to(#ty::#target #carried, #reasons::#reason) })
+    }
+
+    /// The data `next` carries when `state` moves to it with `reason`.
+    fn data(
+        &self,
+        state: &State,
+        next: &State,
+        (target, reason): (&Ident, &Ident),
+    ) -> syn::Result<Option<TokenStream>> {
+        let writes = self.writes(reason);
+        let Some(data) = &next.data else {
+            return match writes {
+                None => Ok(None),
+                Some(_) => Err(syn::Error::new(
+                    target.span(),
+                    format!("`{reason}` writes data, but `{target}` carries none"),
+                )),
+            };
+        };
+        let same = |held: &Path| held.to_token_stream().to_string() == data.to_token_stream().to_string();
+        let keeps = state.data.as_ref().is_some_and(same);
+
+        let written = match writes {
+            Some(Writes::Whole(value)) => value.to_token_stream(),
+            Some(Writes::Fields(fields)) => {
+                let lines = fields.iter().map(|(field, value)| quote! { #field: #value });
+                let rest = keeps.then(|| quote! { , ..*old });
+                // Fields a new record lacks are reported on the result the rule names.
+                let data = respan(data.to_token_stream(), reason.span());
+                quote! { #data { #(#lines),* #rest } }
+            },
+            None if keeps => quote! { *old },
+            None => {
+                return Err(syn::Error::new(
+                    reason.span(),
+                    format!("`{target}` carries data; add `result {reason}:` to say what it holds"),
+                ));
+            },
+        };
+        if state.data.is_none() && mentions(&written, OLD) {
+            return Err(syn::Error::new(
+                reason.span(),
+                format!("`{reason}` reads `old`, but `{}` carries no data", state.name),
+            ));
+        }
+        Ok(Some(written))
+    }
+}
+
+impl Writes {
+    /// Whether some value reads the event's data.
+    fn read_event(&self) -> bool {
+        match self {
+            Self::Whole(value) => mentions(&value.to_token_stream(), EVENT),
+            Self::Fields(fields) => fields
+                .iter()
+                .any(|(_, value)| mentions(&value.to_token_stream(), EVENT)),
+        }
+    }
+}
+
+/// A struct pattern with the rule's conditions on `source`; `_` when it has none.
+///
+/// It spans the conditions, so rustc underlines the rule it can never reach.
+fn fields(ty: &TokenStream, rule: &Rule, source: Source) -> TokenStream {
+    let conditions: Vec<&Condition> = rule
+        .conditions
+        .iter()
+        .filter(|condition| condition.source == source)
+        .collect();
+    let (Some(first), Some(last)) = (conditions.first(), conditions.last()) else {
+        return quote_spanned! {rule.start=> _ };
+    };
+
+    let patterns = conditions.iter().map(|Condition { word, values, .. }| {
+        let fact = pascal_case(word);
+        let variants = values.iter().map(|value| {
+            let variant = pascal_case(value);
+            // Braces match a variant whether or not it carries data.
+            quote! { #fact::#variant { .. } }
+        });
+        quote! { #word: #(#variants)|* }
+    });
+    let ty = respan(ty.clone(), first.word.span());
+    let end = last.values.last().map_or(rule.start, Ident::span);
+    let mut body = proc_macro2::Group::new(proc_macro2::Delimiter::Brace, quote! { #(#patterns,)* .. });
+    body.set_span(end);
+
+    quote! { #ty #body }
+}
+
+/// Whether the next word is `word`.
+fn at(input: ParseStream<'_>, word: &str) -> bool {
+    input.cursor().ident().is_some_and(|(ident, _)| ident == word)
+}
+
+/// Whether `tokens` hold the identifier `name`, but not as a field: `event.at`, not `old.event`.
+fn mentions(tokens: &TokenStream, name: &str) -> bool {
+    let mut after_dot = false;
+    for token in tokens.clone() {
+        let found = match &token {
+            proc_macro2::TokenTree::Ident(ident) => !after_dot && ident == name,
+            proc_macro2::TokenTree::Group(group) => mentions(&group.stream(), name),
+            proc_macro2::TokenTree::Punct(_) | proc_macro2::TokenTree::Literal(_) => false,
+        };
+        if found {
+            return true;
+        }
+        after_dot = matches!(&token, proc_macro2::TokenTree::Punct(punct) if punct.as_char() == '.');
+    }
+
+    false
+}
+
+/// `tokens` reported at `span`.
+fn respan(tokens: TokenStream, span: Span) -> TokenStream {
+    tokens
+        .into_iter()
+        .map(|mut token| {
+            token.set_span(span);
+            token
+        })
+        .collect()
+}
+
+/// `asks_for` to `AsksFor`, at the same place.
+fn pascal_case(word: &Ident) -> Ident {
+    let name: String = word
+        .to_string()
+        .split('_')
+        .flat_map(|part| {
+            let mut letters = part.chars();
+            letters
+                .next()
+                .into_iter()
+                .flat_map(char::to_uppercase)
+                .chain(letters)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+
+    Ident::new(&name, word.span())
+}
+
+#[cfg(test)]
+mod tests {
+    use proc_macro2::TokenStream;
+    use quote::quote;
+
+    use super::{Machine, expand};
+
+    #[test]
+    fn rules_lower_to_a_step() {
+        let lowered = lower(quote! {
+            fn step(Name, Event, Facts) -> Reason;
+            state Free:
+                on Enroll => Held, Enrolled
+                on Rotate => reject
+            state Held(Record):
+                on Enroll => stay, Taken
+                on Rotate:
+                    old.origin seeded, asks_for same_key | previous => stay, KeyReused
+                    otherwise => Held, Rotated
+            result Enrolled:
+                current = event.key
+                previous = None
+            result Rotated:
+                current = event.key
+                previous = Some(old.current)
+        });
+        let expected = quote! {
+            #[::machine::step]
+            fn step(state: &Name, event: Event, facts: Facts) -> Option<Transition<Name, Reason>> {
+                match state {
+                    Name::Free => match event {
+                        Event::Enroll(event) => to(
+                            Name::Held(Record { current: event.key, previous: None }),
+                            Reason::Enrolled
+                        ),
+                        Event::Rotate { .. } => reject(),
+                    },
+                    Name::Held(old) => match event {
+                        Event::Enroll { .. } => to(Name::Held(*old), Reason::Taken),
+                        Event::Rotate(event) => match (old, facts) {
+                            (
+                                Record { origin: Origin::Seeded { .. }, .. },
+                                Facts { asks_for: AsksFor::SameKey { .. } | AsksFor::Previous { .. }, .. }
+                            ) => to(Name::Held(*old), Reason::KeyReused),
+                            (_, _) => to(
+                                Name::Held(Record {
+                                    current: event.key,
+                                    previous: Some(old.current),
+                                    ..*old
+                                }),
+                                Reason::Rotated
+                            ),
+                        },
+                    },
+                }
+            }
+        };
+
+        assert_eq!(
+            lowered,
+            Ok(expected.to_string()),
+            "one nested match per state and event"
+        );
+    }
+
+    #[test]
+    fn a_result_is_all_of_the_next_states_data() {
+        let lowered = lower(quote! {
+            fn step(Token, Event, Facts) -> Reason;
+            state Live:
+                on Redeem => Spent, Redeemed
+            state Spent(Uuid):
+                on Redeem => stay, Invalid
+            result Redeemed = event
+        });
+
+        assert!(
+            lowered.is_ok_and(|step| step.contains("Token :: Spent (event)")),
+            "the event is the data"
+        );
+    }
+
+    #[test]
+    fn mistakes_name_the_rule() {
+        let cases = [
+            (
+                quote! { state Free: on Enroll => Hold, Enrolled },
+                "no `state` block has this name",
+            ),
+            (
+                quote! { state Held(Record): on Rotate => stay, Rotated result Rotated: current = event.key },
+                "`stay` changes nothing, but `Rotated` writes data; name the state: `Held, Rotated`",
+            ),
+            (
+                quote! { state Free: on Enroll => Held, Enrolled state Held(Record): on Enroll => stay, Taken },
+                "`Held` carries data; add `result Enrolled:` to say what it holds",
+            ),
+            (
+                quote! { state Held(Record): on Delete => Free, Removed state Free: on Delete => stay, Absent
+                result Removed: current = None },
+                "`Removed` writes data, but `Free` carries none",
+            ),
+            (
+                quote! { state Free: on Enroll => Held, Enrolled state Held(Record): on Enroll => stay, Taken
+                result Enrolled: current = old.current },
+                "`Enrolled` reads `old`, but `Free` carries no data",
+            ),
+            (
+                quote! { state Free: on Enroll: old.origin seeded => stay, Taken },
+                "`Free` carries no data",
+            ),
+            (
+                quote! { state Free: on Enroll => stay, Taken result Enrolled: current = None },
+                "no rule has this result",
+            ),
+            (
+                quote! { state Free: on Enroll => Free, Taken result Taken = event result Taken = event },
+                "this result is declared twice",
+            ),
+            (
+                quote! { state Free: on Enroll => stay },
+                "a rule ends in `stay, Reason`, `State, Reason` or `reject`",
+            ),
+            (
+                quote! { state Free: on Enroll: history => stay, Taken },
+                "expected a value: `history some_value`",
+            ),
+            (quote! { state Free: }, "unexpected end of input, expected `on Event:`"),
+            (quote! { rule Free: }, "expected `state Name:` or `result Name:`"),
+        ];
+        for (rules, expected) in cases {
+            let error = lower(quote! { fn step(Name, Event, Facts) -> Reason; #rules }).err();
+            assert_eq!(error.as_deref(), Some(expected), "{rules}");
+        }
+    }
+
+    #[test]
+    fn a_machine_names_its_four_types() {
+        assert_eq!(
+            lower(quote! { fn step(Name, Event) -> Reason; }),
+            Err("a machine is `fn step(State, Event, Facts) -> Reason;`".to_owned()),
+            "the facts are missing"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Test Utilities
+    // -----------------------------------------------------------------------
+
+    /// The step a machine lowers to, or its first error.
+    fn lower(tokens: TokenStream) -> Result<String, String> {
+        syn::parse2::<Machine>(tokens)
+            .and_then(|machine| expand(&machine))
+            .map(|step| step.to_string())
+            .map_err(|error| error.to_string())
+    }
+}

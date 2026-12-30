@@ -610,7 +610,8 @@ fn pattern_text(pat: &Pat) -> Option<String> {
                 })
                 .collect();
             if named.is_empty() {
-                return None;
+                // `Token::Spent { .. }` names a variant; `Facts { .. }` constrains nothing.
+                return (fields.path.segments.len() > 1).then(|| last_segment(&fields.path));
             }
             Some(named.join(", "))
         },
