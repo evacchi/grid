@@ -7,11 +7,14 @@ use std::{
 
 use dashmap::mapref::one::RefMut;
 
+use self::publication::{Age, Capacity, Event, Facts, Lifetime, Order, Payload, Qualification, Reason};
 use super::{
     Dropped, Ingested, LoadStore, MAX_METRICS_PER_PROVIDER, MAX_PROVIDERS, Observation, Provider, ScrapeClock,
     exposition, parse_sample, push_observation, rebase_age,
 };
 use crate::revision::{self, Revision};
+
+mod publication;
 
 // ---------------------------------------------------------------------------
 // Constants
@@ -249,15 +252,9 @@ impl LoadStore {
 
     /// Commit all validated rows while holding exactly one provider entry lock.
     fn commit(&self, provider: &mut Provider, batch: Batch<'_>, scrape: &ScrapeClock<'_>, max_age_ms: i64) -> Commit {
-        if provider.duplicate(&batch) {
-            return Commit::Duplicate;
-        }
-        if !provider.accept(&batch, scrape, max_age_ms) {
-            return Commit::Rejected;
-        }
-        if !provider.fits(&batch) {
-            provider.invalidate();
-            return Commit::Rejected;
+        match provider.accept(&batch, scrape, max_age_ms) {
+            Commit::Accepted => {},
+            refused @ (Commit::Duplicate | Commit::Capped | Commit::Rejected) => return refused,
         }
         for mut row in batch.rows {
             let Some(at_ms) = rebase_age(scrape.reference_ms, row.origin_ms, scrape.local_now_ms) else {
@@ -363,23 +360,6 @@ impl Guard {
 }
 
 impl Provider {
-    /// Repeated polls of a complete publication cannot refresh its age or qualification.
-    fn duplicate(&self, batch: &Batch<'_>) -> bool {
-        batch
-            .revision
-            .as_ref()
-            .zip(self.guard.newest.as_ref())
-            .is_some_and(|(next, held)| {
-                next.order() == held.order()
-                    && next.uid == held.uid
-                    && next.generation == held.generation
-                    && next.batch_samples == held.batch_samples
-            })
-            && batch.refusal.is_none()
-            && !batch.invalid_identity
-            && batch.complete()
-    }
-
     /// Consume observed authority even when this publication has no usable data.
     fn reject(&mut self) {
         if let Some(fence) = &self.guard.fence {
@@ -441,62 +421,136 @@ impl Provider {
         self.disqualify();
     }
 
-    /// Decide one complete publication while the provider entry remains locked.
-    fn accept(&mut self, batch: &Batch<'_>, scrape: &ScrapeClock<'_>, max_age_ms: i64) -> bool {
-        if batch.revision.as_ref().is_some_and(|revision| self.rollback(revision)) {
-            return false;
-        }
-        if batch
+    /// Decide one publication while the provider entry remains locked.
+    fn accept(&mut self, batch: &Batch<'_>, scrape: &ScrapeClock<'_>, max_age_ms: i64) -> Commit {
+        let state = if self.guard.epoch.is_some() {
+            Qualification::Learning
+        } else {
+            Qualification::Unqualified
+        };
+        let event = if batch.revision.is_some() {
+            Event::Publish
+        } else {
+            Event::Report
+        };
+        let at_ms = batch
+            .revision
+            .as_ref()
+            .and_then(|revision| rebase_age(scrape.reference_ms, revision.timestamp_ms, scrape.local_now_ms));
+        let facts = self.facts(batch, at_ms, (scrape.local_now_ms, max_age_ms));
+        let (_next, reason) = publication::step(state, event, facts);
+
+        self.apply(reason, batch.revision.as_ref(), at_ms)
+    }
+
+    /// What the rules read of `batch`, published at `at_ms` by the local clock.
+    fn facts(&self, batch: &Batch<'_>, at_ms: Option<i64>, (now_ms, max_age_ms): (i64, i64)) -> Facts {
+        let usable = batch.refusal.is_none() && batch.complete();
+        let empty = batch
+            .revision
+            .as_ref()
+            .is_some_and(|revision| revision.batch_samples == 0);
+        let renewed = batch
             .revision
             .as_ref()
             .zip(self.guard.newest.as_ref())
-            .is_some_and(|(next, held)| next.order() <= held.order())
-        {
-            return false;
-        }
-        if batch.refusal.is_some() || !batch.complete() || self.guard.serial == u64::MAX {
-            self.reject();
-            return false;
-        }
-        if let Some(revision) = &batch.revision {
-            if revision.batch_samples == 0 {
-                self.guard.newest = Some(revision.clone());
-                self.invalidate();
-                return true;
-            }
-            self.qualify(revision, scrape, max_age_ms)
-        } else {
-            if self.guard.epoch.is_some() || self.guard.accepted_at.is_some() {
-                self.metrics.clear();
-            }
-            self.disqualify();
-            true
+            .is_none_or(|(next, held)| {
+                held.uid != next.uid
+                    || held.generation != next.generation
+                    || held.publisher_epoch != next.publisher_epoch
+            });
+
+        Facts {
+            order: self.order(batch, usable),
+            payload: if !usable || self.guard.serial == u64::MAX {
+                Payload::Unusable
+            } else if empty {
+                Payload::Empty
+            } else {
+                Payload::Complete
+            },
+            age: match at_ms {
+                Some(at_ms) if (0..=max_age_ms).contains(&now_ms.saturating_sub(at_ms)) => Age::Fresh,
+                Some(_) => Age::TooOld,
+                None => Age::Unknown,
+            },
+            lifetime: if renewed || !self.guard.fresh(now_ms, max_age_ms) {
+                Lifetime::New
+            } else {
+                Lifetime::Same
+            },
+            capacity: if self.fits(batch) {
+                Capacity::Fits
+            } else {
+                Capacity::Exceeded
+            },
         }
     }
 
-    /// Qualify a newer complete publication without importing old windows.
-    fn qualify(&mut self, revision: &Revision, scrape: &ScrapeClock<'_>, max_age_ms: i64) -> bool {
-        let Some(at_ms) = rebase_age(scrape.reference_ms, revision.timestamp_ms, scrape.local_now_ms) else {
-            self.invalidate();
-            return false;
+    /// Where `batch` falls among the publications seen; `usable` when nothing in it was refused.
+    fn order(&self, batch: &Batch<'_>, usable: bool) -> Order {
+        let Some(next) = &batch.revision else {
+            return Order::Newer;
         };
-        let changed = self.guard.newest.as_ref().is_none_or(|held| {
-            held.uid != revision.uid
-                || held.generation != revision.generation
-                || held.publisher_epoch != revision.publisher_epoch
+        let newest = self.guard.newest.as_ref();
+        let repeated = newest.is_some_and(|held| {
+            next.order() == held.order()
+                && next.uid == held.uid
+                && next.generation == held.generation
+                && next.batch_samples == held.batch_samples
         });
-        if changed || self.guard.epoch.is_none() || !self.guard.fresh(scrape.local_now_ms, max_age_ms) {
+
+        if repeated && usable && !batch.invalid_identity {
+            Order::Repeated
+        } else if self.rollback(next) {
+            Order::RolledBack
+        } else if newest.is_some_and(|held| next.order() <= held.order()) {
+            Order::Delayed
+        } else {
+            Order::Newer
+        }
+    }
+
+    /// Carry out what the rules decided about a batch with `revision`, published at `at_ms`.
+    fn apply(&mut self, reason: Reason, revision: Option<&Revision>, at_ms: Option<i64>) -> Commit {
+        match reason {
+            Reason::Repeated => return Commit::Duplicate,
+            Reason::RolledBack | Reason::Delayed => return Commit::Rejected,
+            Reason::Unusable => {
+                self.reject();
+                return Commit::Rejected;
+            },
+            Reason::AgeUnknown => {
+                self.invalidate();
+                return Commit::Rejected;
+            },
+            Reason::Unversioned => {
+                self.disqualify();
+                return Commit::Accepted;
+            },
+            Reason::RevisionLost => {
+                self.invalidate();
+                return Commit::Accepted;
+            },
+            Reason::Emptied | Reason::TooOld | Reason::TooManyMetrics | Reason::Started | Reason::Continued => {},
+        }
+
+        // The rest advance the order, whether or not the payload is kept.
+        if let Some(revision) = revision {
+            self.guard.newest = Some(revision.clone());
+        }
+        if reason != Reason::Continued {
             self.invalidate();
         }
-        self.guard.serial = self.guard.serial.saturating_add(1);
-        self.guard.newest = Some(revision.clone());
-        if !(0..=max_age_ms).contains(&scrape.local_now_ms.saturating_sub(at_ms)) {
-            self.invalidate();
-            return false;
+        if matches!(reason, Reason::TooOld | Reason::TooManyMetrics) {
+            return Commit::Rejected;
         }
-        self.guard.accepted_at = Some(at_ms);
-        self.guard.epoch.get_or_insert(self.guard.serial);
-        true
+        if matches!(reason, Reason::Started | Reason::Continued) {
+            self.guard.serial = self.guard.serial.saturating_add(1);
+            self.guard.accepted_at = at_ms;
+            self.guard.epoch.get_or_insert(self.guard.serial);
+        }
+        Commit::Accepted
     }
 }
 
