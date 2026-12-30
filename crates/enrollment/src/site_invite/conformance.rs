@@ -392,7 +392,7 @@ async fn a_deleted_secret_revokes_the_token() {
 async fn an_invite_restarted_before_its_mint_mints() {
     let (api, ctx) = seeded();
     pin_site_d(&ctx).await;
-    drop(round(&api, &ctx).await);
+    let _requeue = round(&api, &ctx).await;
     let invite: SiteInvite = serde_json::from_value(api.get(PATH).expect("invite stored")).expect("invite parses");
     let refused = reconcile(Arc::new(invite), Arc::clone(&ctx)).await;
     assert!(refused.is_err(), "the name is pinned by another token");

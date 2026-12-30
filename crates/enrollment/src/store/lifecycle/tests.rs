@@ -901,6 +901,12 @@ fn signing(sign: Sign, key: &str, certificate: &str) -> Result<Issued, StoreErro
     }
 }
 
+/// What a store says of a mint whose identifier another token has.
+const ID_IN_USE: &str = "site token id is already in use";
+
+/// What the memory store says of a mint whose digest another token has.
+const DIGEST_IN_USE: &str = "site token digest is already in use";
+
 /// The token rule's name for a store error.
 fn refusal(error: &StoreError) -> token::Reason {
     match error {
@@ -911,11 +917,9 @@ fn refusal(error: &StoreError) -> token::Reason {
         StoreError::KeyReused => token::Reason::KeyReused,
         StoreError::KeyMismatch => token::Reason::SignFailed,
         StoreError::TokenInvalid => token::Reason::TokenInvalid,
-        StoreError::Backend(message) if message == token::Reason::IdInUse.message() => token::Reason::IdInUse,
+        StoreError::Backend(message) if message == ID_IN_USE => token::Reason::IdInUse,
         // Postgres reports its unique index in its own words.
-        StoreError::Backend(message)
-            if message == token::Reason::DigestInUse.message() || message.contains("idx_site_tokens_token") =>
-        {
+        StoreError::Backend(message) if message == DIGEST_IN_USE || message.contains("idx_site_tokens_token") => {
             token::Reason::DigestInUse
         },
         StoreError::Backend(_) | StoreError::Refused(_) => panicked(error),

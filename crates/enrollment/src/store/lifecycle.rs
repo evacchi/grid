@@ -71,6 +71,7 @@ pub(super) mod token {
     use uuid::Uuid;
 
     use super::{History, OptIn, Sign, name::Name};
+    use crate::store::StoreError;
 
     /// Where a token is. Its row is fixed at mint; only the spender is written later.
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -180,63 +181,58 @@ pub(super) mod token {
         Changed,
     }
 
-    /// What a token event did; the refusals are `StoreError` variants.
+    /// What a token event did.
     #[derive(Clone, Copy, Debug, Eq, PartialEq, Reason)]
+    #[reason(error = StoreError)]
     pub(super) enum Reason {
         /// `Ok(token_id)`, a new row.
-        #[reason(message = "site token minted")]
         Minted,
 
         /// `Ok(token_id)`, the held row unchanged.
-        #[reason(message = "site token mint repeated")]
         Retried,
 
         /// `Ok((enrollment_id, issued))`.
-        #[reason(message = "site token redeemed")]
         Redeemed,
 
         /// `Ok(())`, the row removed.
-        #[reason(message = "site token revoked")]
         Revoked,
 
         /// No call: the clock passed `expires_at`.
-        #[reason(message = "site token expired")]
         Lapsed,
 
-        /// `StoreError::NameTaken`.
-        #[reason(message = "site name is already taken")]
+        /// An enrollment holds the name.
+        #[reason(error = StoreError::NameTaken)]
         NameTaken,
 
-        /// `StoreError::NameDeleted`.
-        #[reason(message = "site name was deleted")]
+        /// The name's enrollment was deleted, and the token does not opt in to it.
+        #[reason(error = StoreError::NameDeleted)]
         NameDeleted,
 
-        /// `StoreError::TokenOutstanding`.
-        #[reason(message = "a live site token already pins this site name")]
+        /// Another live token pins the name.
+        #[reason(error = StoreError::TokenOutstanding)]
         TokenOutstanding,
 
-        /// `StoreError::Backend`.
-        #[reason(message = "site token digest is already in use")]
+        /// Another token has the digest.
+        #[reason(error = StoreError::Backend("site token digest is already in use".to_owned()))]
         DigestInUse,
 
-        /// `StoreError::Backend`.
-        #[reason(message = "site token id is already in use")]
+        /// A different token has the identifier.
+        #[reason(error = StoreError::Backend("site token id is already in use".to_owned()))]
         IdInUse,
 
-        /// `StoreError::TokenInvalid`.
-        #[reason(message = "site token is not valid")]
+        /// The token is missing, spent or expired; the caller cannot tell which.
+        #[reason(error = StoreError::TokenInvalid)]
         TokenInvalid,
 
-        /// `StoreError::KeyReused`.
-        #[reason(message = "key was enrolled before")]
+        /// The signed key was enrolled before, under this or another name.
+        #[reason(error = StoreError::KeyReused)]
         KeyReused,
 
         /// Whatever `sign` returned: `KeyMismatch` or `Backend`.
-        #[reason(message = "signing failed")]
         SignFailed,
 
-        /// `StoreError::NotFound`.
-        #[reason(message = "no such site token")]
+        /// No token to revoke.
+        #[reason(error = StoreError::NotFound)]
         NotFound,
     }
 
@@ -303,6 +299,7 @@ pub(super) mod name {
     use uuid::Uuid;
 
     use super::{History, Key, OffsetDateTime, OptIn, Sign, token::Token};
+    use crate::store::Refusal;
 
     /// Where a name is.
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -526,92 +523,77 @@ pub(super) mod name {
         Unknown,
     }
 
-
-    /// What a name event did; the refusals are `StoreError`, `Refusal` and `Seeded` variants.
+    /// What a name event did; the errors are those of a renewal.
     #[derive(Clone, Copy, Debug, Eq, PartialEq, Reason)]
+    #[reason(error = Refusal)]
     pub(super) enum Reason {
         /// `Ok((enrollment_id, issued))`, a new record.
-        #[reason(message = "site enrolled")]
         Redeemed,
 
         /// `Seeded::Registered`, a new reserved record.
-        #[reason(message = "reserved name registered")]
         Registered,
 
         /// `Seeded::Reset`: new key, new epoch, freeze cleared.
-        #[reason(message = "a newer seed replaced the record's key")]
         Reset,
 
         /// `Seeded::Acknowledged`: only the generation is recorded.
-        #[reason(message = "a newer seed for a held key")]
         Acknowledged,
 
         /// `Seeded::Unchanged`.
-        #[reason(message = "the record already reflects this seed")]
         SeedUnchanged,
 
         /// `Seeded::Older`.
-        #[reason(message = "the seed is older than the one applied")]
         SeedOlder,
 
         /// `Seeded::NotReserved`.
-        #[reason(message = "a record that is not reserved holds the name")]
         NotReserved,
 
         /// `RenewAction::Rotate`: the requested key becomes current.
-        #[reason(message = "renewed with a new key")]
         Rotated,
 
         /// `RenewAction::Resign`: only the expiry moves.
-        #[reason(message = "current key signed again")]
         Resigned,
 
         /// `Ok(())`, the record removed, the name recorded as deleted.
-        #[reason(message = "enrollment deleted")]
         Removed,
 
         /// `StoreError::TokenInvalid`.
-        #[reason(message = "site token is not valid")]
         TokenInvalid,
 
         /// `StoreError::NameTaken`.
-        #[reason(message = "site name is already taken")]
         NameTaken,
 
         /// `StoreError::NameDeleted`.
-        #[reason(message = "site name was deleted")]
         NameDeleted,
 
-        /// `StoreError::KeyReused` on redeem, `Refusal::KeyReused` on renew.
-        #[reason(message = "key was enrolled before")]
+        /// The key was enrolled before. A redeem reports the token's reason.
+        #[reason(error = Refusal::KeyReused)]
         KeyReused,
 
         /// Whatever `sign` returned.
-        #[reason(message = "signing failed")]
         SignFailed,
 
-        /// `Refusal::UnknownSite`.
-        #[reason(message = "no enrollment holds this site name")]
+        /// No record to renew.
+        #[reason(error = Refusal::UnknownSite)]
         UnknownSite,
 
-        /// `Refusal::Forked`.
-        #[reason(message = "a replaced key asked for a new key; the record is now frozen")]
+        /// A second holder of the identity appeared: the record is now frozen.
+        #[reason(error = Refusal::Forked)]
         Forked,
 
-        /// `Refusal::Frozen`.
-        #[reason(message = "the record is frozen until a grid-admin deletes it")]
+        /// An earlier fork froze the record.
+        #[reason(error = Refusal::Frozen)]
         Frozen,
 
-        /// `Refusal::Superseded`.
-        #[reason(message = "the presented certificate predates the site's current enrollment")]
+        /// The presented leaf is from before this incarnation of the record.
+        #[reason(error = Refusal::Superseded)]
         Superseded,
 
-        /// `Refusal::RecordBehind`.
-        #[reason(message = "the presented certificate is newer than the site's record")]
+        /// The presented leaf is newer than the record, as after a restored database.
+        #[reason(error = Refusal::RecordBehind)]
         RecordBehind,
 
         /// `StoreError::NotFound`.
-        #[reason(message = "no enrollment holds this site name")]
         NotFound,
     }
 

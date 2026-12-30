@@ -38,7 +38,7 @@ impl Inner {
             return Ok(token_id);
         }
         if next.reason != token::Reason::Retried {
-            return Err(refused(next.reason));
+            return Err(next.reason.error().unwrap_or_else(untaken));
         }
         Ok(token_id)
     }
@@ -77,7 +77,7 @@ impl Inner {
         // As in `run`: any answer but `SignFailed` needs no certificate.
         let unsigned = step(Sign::Failed, History::New)?;
         if unsigned.reason != token::Reason::SignFailed {
-            return Err(refused(unsigned.reason));
+            return Err(unsigned.reason.error().unwrap_or_else(untaken));
         }
         let pin = pin.ok_or_else(untaken)?;
         let issued = sign(&pin)?;
@@ -103,7 +103,7 @@ impl Inner {
         self.put(&pin.site_name, next_name.state);
         self.keep(token_id, next_token.state);
         if next_token.reason != token::Reason::Redeemed {
-            return Err(refused(next_token.reason));
+            return Err(next_token.reason.error().unwrap_or_else(untaken));
         }
         Ok((id, issued))
     }
@@ -115,7 +115,7 @@ impl Inner {
 
         self.keep(token_id, next.state);
         if next.reason != token::Reason::Revoked {
-            return Err(refused(next.reason));
+            return Err(next.reason.error().unwrap_or_else(untaken));
         }
         Ok(())
     }
@@ -235,24 +235,5 @@ fn opt_in(allow_deleted_name: bool) -> OptIn {
         OptIn::Allows
     } else {
         OptIn::Refuses
-    }
-}
-
-/// The error a refused token request returns.
-fn refused(reason: token::Reason) -> StoreError {
-    match reason {
-        token::Reason::NameTaken => StoreError::NameTaken,
-        token::Reason::NameDeleted => StoreError::NameDeleted,
-        token::Reason::TokenOutstanding => StoreError::TokenOutstanding,
-        token::Reason::TokenInvalid => StoreError::TokenInvalid,
-        token::Reason::KeyReused => StoreError::KeyReused,
-        token::Reason::NotFound => StoreError::NotFound,
-        token::Reason::DigestInUse | token::Reason::IdInUse => StoreError::Backend(reason.message().to_owned()),
-        token::Reason::Minted
-        | token::Reason::Retried
-        | token::Reason::Redeemed
-        | token::Reason::Revoked
-        | token::Reason::Lapsed
-        | token::Reason::SignFailed => untaken(),
     }
 }

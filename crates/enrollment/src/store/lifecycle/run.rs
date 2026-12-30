@@ -20,8 +20,7 @@ use super::{
     name::{self, AsksFor, ConnectsWith, Leaf, SeedAge, SeedKey},
 };
 use crate::store::{
-    EnrollmentRecord, Held, Issued, Refusal, RenewAction, Renewal, Renewed, SeedRecord, Seeded, StoreError,
-    renewal::RECORD_SKEW,
+    EnrollmentRecord, Held, Issued, RenewAction, Renewal, Renewed, SeedRecord, Seeded, StoreError, renewal::RECORD_SKEW,
 };
 
 /// What a request did to a name.
@@ -61,7 +60,7 @@ where
     let answer = if unsigned.reason == name::Reason::SignFailed {
         sign()
     } else {
-        Err(refused(unsigned.reason))
+        Err(unsigned.reason.error().map_or_else(untaken, StoreError::from))
     };
     let issued = match answer {
         Ok(issued) => issued,
@@ -79,7 +78,7 @@ where
     } else if signed.reason == name::Reason::Resigned {
         RenewAction::Resign
     } else {
-        return Err(refused(signed.reason));
+        return Err(signed.reason.error().map_or_else(untaken, StoreError::from));
     };
     let record = before.record().ok_or_else(untaken)?;
 
@@ -232,33 +231,4 @@ fn seed_facts(before: &name::Name, (key, generation): (Key, u64)) -> name::Facts
         seed_key: if known { SeedKey::Known } else { SeedKey::Unknown },
         ..name::Facts::default()
     }
-}
-
-/// The error a refused renewal returns.
-fn refused(reason: name::Reason) -> StoreError {
-    let refusal = match reason {
-        name::Reason::UnknownSite => Refusal::UnknownSite,
-        name::Reason::KeyReused => Refusal::KeyReused,
-        name::Reason::Forked => Refusal::Forked,
-        name::Reason::Frozen => Refusal::Frozen,
-        name::Reason::Superseded => Refusal::Superseded,
-        name::Reason::RecordBehind => Refusal::RecordBehind,
-        name::Reason::Redeemed
-        | name::Reason::Registered
-        | name::Reason::Reset
-        | name::Reason::Acknowledged
-        | name::Reason::SeedUnchanged
-        | name::Reason::SeedOlder
-        | name::Reason::NotReserved
-        | name::Reason::Rotated
-        | name::Reason::Resigned
-        | name::Reason::Removed
-        | name::Reason::TokenInvalid
-        | name::Reason::NameTaken
-        | name::Reason::NameDeleted
-        | name::Reason::SignFailed
-        | name::Reason::NotFound => return untaken(),
-    };
-
-    refusal.into()
 }

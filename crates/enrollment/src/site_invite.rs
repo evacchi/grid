@@ -254,8 +254,7 @@ async fn apply_invite(invite: &SiteInvite, ctx: &Context) -> Result<Action, Reco
         invite = %invite.name_any(),
         state = ?next.state,
         reason = next.reason.code(),
-        "{}",
-        next.reason.message()
+        "invite reconciled"
     );
 
     match next.state {

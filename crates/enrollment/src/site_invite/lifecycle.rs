@@ -95,35 +95,27 @@ use TokenSecret::Gone;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Reason)]
 pub(super) enum Reason {
     /// An enrollment spent the token.
-    #[reason(message = "an enrollment redeemed the token")]
     TokenSpent,
 
     /// The clock reached the expiry.
-    #[reason(message = "the token's lifetime is over")]
     LifetimeOver,
 
     /// The Secret was deleted.
-    #[reason(message = "the token Secret was deleted")]
     SecretGone,
 
     /// The store dropped a minted token.
-    #[reason(message = "the token was revoked in the store")]
     RowGone,
 
     /// The token is to be minted.
-    #[reason(message = "the token is not minted yet")]
     Minting,
 
     /// The token stands.
-    #[reason(message = "the token can still be redeemed")]
     Usable,
 
     /// The store holds the token.
-    #[reason(message = "the store holds the token")]
     TokenMinted,
 
     /// The store refused it.
-    #[reason(message = "the store refused to mint the token")]
     StoreRefused,
 }
 
