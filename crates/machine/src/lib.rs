@@ -25,8 +25,9 @@
 //! - `Transition<State, Reason>`, and `to` and `reject` to build one.
 //! - Under `cfg(test)`: `table()`, every rule, and `MERMAID`, a state diagram.
 //!
-//! `#[derive(Reason)]` gives each reason a status code and message; several
-//! variants may share a code.
+//! `#[derive(Reason)]` gives each reason a status code, its name by default; several
+//! variants may share one. It can add a message, on every variant or none, and the
+//! error a caller gets: `#[reason(error = SomeError::Locked)]`.
 //!
 //! ```
 //! mod door {
@@ -345,9 +346,12 @@ pub fn derive_facts(input: TokenStream) -> TokenStream {
         .into()
 }
 
-/// A status code and message per variant of a fieldless enum.
+/// `code()`, and optionally `message()` and `error()`, on a fieldless enum.
 ///
-/// Each variant carries `#[reason(message = "..")]`; `code = ".."` defaults to the variant name.
+/// - `code = ".."` defaults to the variant name.
+/// - `message = ".."` goes on every variant or none; without it there is no `message()`.
+/// - `error = SomeError::Variant` is what `error()` returns; the enum names the type with `#[reason(error =
+///   SomeError)]`.
 #[proc_macro_derive(Reason, attributes(reason))]
 pub fn derive_reason(input: TokenStream) -> TokenStream {
     let input = syn::parse_macro_input!(input as syn::DeriveInput);
