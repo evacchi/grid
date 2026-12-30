@@ -784,43 +784,50 @@ async fn sent<S: Store + Sync, G: Signer + Sync>(
     held: &mut pending::Pending,
     token: &str,
 ) -> Result<(Issued, Backoff), EnrollError> {
-    let resent = held.unanswered;
-    held.sending(store, settings.backoff).await?;
-    match Box::pin(redeem(signer, settings.backoff, token, &held.csr)).await {
+    held.advance(store, Event::Send, settings.backoff).await?;
+    let error = match Box::pin(redeem(signer, settings.backoff, token, &held.csr)).await {
         Ok(issued) => {
             let keep = settings.backoff.started_now();
             held.issued(store, &issued, keep).await?;
-            Ok((issued, keep))
+            return Ok((issued, keep));
         },
-        Err(error @ EnrollError::MaybeSpent { .. }) => Err(error),
-        Err(EnrollError::TokenRejected(detail)) if resent => Err(EnrollError::MaybeSpent {
+        Err(error) => error,
+    };
+
+    let reason = held
+        .advance(store, Event::Answer(answer(&error)), settings.backoff.started_now())
+        .await?;
+    match (error, reason) {
+        (EnrollError::TokenRejected(detail), Reason::MaybeSpent) => Err(EnrollError::MaybeSpent {
             detail: format!(
                 "{detail}; an earlier request with this key got no answer and may have spent the invite, so a \
                  new invite may be needed"
             ),
             refused: true,
         }),
-        // A request the signer never answered stays unanswered: an answer may still be out
-        // there, so a later refusal reads as one after a lost answer.
-        Err(error) if resent && !answered_by_signer(&error) => Err(error),
-        Err(error) => {
-            held.answered(store, settings.backoff.started_now()).await?;
-            Err(error)
-        },
+        (error, _) => Err(error),
     }
 }
 
-/// Whether `error` is the signer's answer to the request, rather than a failure to reach it,
-/// trust it, or build the request.
-const fn answered_by_signer(error: &EnrollError) -> bool {
-    matches!(
-        error,
-        EnrollError::TokenRejected(_)
-            | EnrollError::NameTaken(_)
-            | EnrollError::NameDeleted(_)
-            | EnrollError::Refused(_)
-            | EnrollError::InvalidResponse(_)
-    )
+/// How the attempt that failed with `error` ended, as the request rules read it.
+const fn answer(error: &EnrollError) -> Answer {
+    match error {
+        EnrollError::TokenRejected(_) => Answer::TokenRefused,
+        EnrollError::NameTaken(_)
+        | EnrollError::NameDeleted(_)
+        | EnrollError::Refused(_)
+        | EnrollError::InvalidResponse(_) => Answer::Refused,
+        EnrollError::MaybeSpent { .. } => Answer::Lost,
+        EnrollError::Config(_)
+        | EnrollError::SignerUntrusted(_)
+        | EnrollError::SignerLapsed(_)
+        | EnrollError::RefNotFound(_)
+        | EnrollError::NameMismatch(_)
+        | EnrollError::NotStored(_)
+        | EnrollError::PendingForeign(_)
+        | EnrollError::Unreachable(_)
+        | EnrollError::Kube(_) => Answer::NotDelivered,
+    }
 }
 
 /// Present the invite to `signer`, retrying only a request that never left.
@@ -1094,8 +1101,10 @@ pub(crate) async fn in_flight_for(secrets: &Api<Secret>, site_secret: &str) -> R
     pending::held_for(secrets, site_secret).await
 }
 pub mod renew;
+mod request;
 mod signer;
 
+use request::{Answer, Event, Reason};
 use signer::{Issued, Leaf, LeafError, Signer, SignerError};
 
 #[cfg(test)]

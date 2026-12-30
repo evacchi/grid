@@ -8,7 +8,11 @@ use kube::api::ObjectMeta;
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
-use super::{Attempt, Backoff, Created, EnrollError, Issued, MANAGED_BY, Settings, Store, Target, with_backoff};
+use super::{
+    Attempt, Backoff, Created, EnrollError, Issued, MANAGED_BY, Settings, Store, Target,
+    request::{self, Answer, Certificate, Event, Facts, Key, MadeFor, Reason, Request},
+    with_backoff,
+};
 
 /// The request, PEM.
 const CSR: &str = "csr.pem";
@@ -105,8 +109,8 @@ pub(super) struct Pending {
     pub(super) key: Zeroizing<String>,
     /// What the signer issued for it, once it answered.
     pub(super) issued: Option<Issued>,
-    /// Whether an earlier request went out with no definitive answer.
-    pub(super) unanswered: bool,
+    /// Where it stands with the signer.
+    state: Request,
     /// The resource version a write must match.
     version: String,
 }
@@ -174,16 +178,26 @@ pub(super) async fn read<S: Store + Sync>(
     let Some(held) = of(name, secret) else {
         return Ok(None);
     };
-    let why = if recorded.as_ref() != Some(binding) {
-        Some("it was made for another site name, grid CA or invite")
-    } else if !certs::key_matches_csr(&held.key, &held.csr) {
-        Some("its key is not the request's")
-    } else if held.issued.as_ref().is_some_and(|issued| expired(&issued.certificate)) {
-        Some("the certificate kept for it has expired")
-    } else {
-        None
+    let facts = Facts {
+        made_for: if recorded.as_ref() == Some(binding) {
+            MadeFor::This
+        } else {
+            MadeFor::Another
+        },
+        key: if certs::key_matches_csr(&held.key, &held.csr) {
+            Key::Own
+        } else {
+            Key::Foreign
+        },
+        certificate: if held.issued.as_ref().is_some_and(|issued| expired(&issued.certificate)) {
+            Certificate::Expired
+        } else {
+            Certificate::Usable
+        },
     };
-    if let Some(why) = why {
+    let next = request::step(&held.state, Event::Read, facts).ok_or_else(untaken)?;
+    if next.state == Request::Absent {
+        let why = next.reason.code();
         tracing::warn!(secret = %held.name, why, "discarding the enrollment request in flight");
         clear(store, target, backoff).await?;
         return Ok(None);
@@ -213,12 +227,19 @@ fn of(name: String, secret: Secret) -> Option<Pending> {
             certificate,
             ca_certificate,
         });
+    let state = if issued.is_some() {
+        Request::Issued
+    } else if unanswered {
+        Request::Unanswered
+    } else {
+        Request::Kept
+    };
     Some(Pending {
         csr: text(&data, CSR)?,
         key: Zeroizing::new(text(&data, KEY)?),
         name,
         issued,
-        unanswered,
+        state,
         version,
     })
 }
@@ -251,7 +272,7 @@ pub(super) async fn stash<S: Store + Sync>(
         csr,
         key,
         issued: None,
-        unanswered: false,
+        state: Request::Kept,
     })
 }
 
@@ -330,27 +351,21 @@ async fn patched<S: Store + Sync>(store: &S, name: &str, patch: &Value, backoff:
 }
 
 impl Pending {
-    /// Mark a request about to go out as unanswered.
-    pub(super) async fn sending<S: Store + Sync>(&mut self, store: &S, backoff: Backoff) -> Result<(), EnrollError> {
-        if self.unanswered {
-            return Ok(());
+    /// Move the request by `event`, and mark or unmark it in its Secret when that changed.
+    pub(super) async fn advance<S: Store + Sync>(
+        &mut self,
+        store: &S,
+        event: Event,
+        backoff: Backoff,
+    ) -> Result<Reason, EnrollError> {
+        let next = request::step(&self.state, event, Facts::default()).ok_or_else(untaken)?;
+        if next.state.marked() != self.state.marked() {
+            let patch = json!({ "metadata": self.marking(next.state) });
+            patched(store, &self.name, &patch, backoff).await?;
+            self.refresh(store).await?;
         }
-        let patch = json!({
-            "metadata": { "resourceVersion": self.version, "annotations": { UNANSWERED: "true" } },
-        });
-        patched(store, &self.name, &patch, backoff).await?;
-        self.refresh(store).await
-    }
-
-    /// Record a definitive answer that issued nothing, so a later refusal is not read as a
-    /// spent invite.
-    pub(super) async fn answered<S: Store + Sync>(&mut self, store: &S, backoff: Backoff) -> Result<(), EnrollError> {
-        let patch = json!({
-            "metadata": { "resourceVersion": self.version, "annotations": { UNANSWERED: Value::Null } },
-        });
-        patched(store, &self.name, &patch, backoff).await?;
-        self.unanswered = false;
-        self.refresh(store).await
+        self.state = next.state;
+        Ok(next.reason)
     }
 
     /// Keep what the signer issued, so it outlives this process until it is stored.
@@ -360,16 +375,24 @@ impl Pending {
         issued: &Issued,
         backoff: Backoff,
     ) -> Result<(), EnrollError> {
+        let answered = Event::Answer(Answer::Certificate);
+        let next = request::step(&self.state, answered, Facts::default()).ok_or_else(untaken)?;
         let patch = json!({
-            "metadata": { "resourceVersion": self.version, "annotations": { UNANSWERED: Value::Null } },
+            "metadata": self.marking(next.state),
             "data": {
                 CERT: ByteString(issued.certificate.clone().into_bytes()),
                 CA: ByteString(issued.ca_certificate.clone().into_bytes()),
             },
         });
         patched(store, &self.name, &patch, backoff).await?;
-        self.unanswered = false;
+        self.state = next.state;
         self.refresh(store).await
+    }
+
+    /// The metadata marking the Secret for `state`, refused when the Secret changed since it was read.
+    fn marking(&self, state: Request) -> Value {
+        let mark = if state.marked() { json!("true") } else { Value::Null };
+        json!({ "resourceVersion": self.version, "annotations": { UNANSWERED: mark } })
     }
 
     /// The resource version a next write must match.
@@ -377,6 +400,11 @@ impl Pending {
         self.version = version_of(store, &self.name).await?;
         Ok(())
     }
+}
+
+/// A request in a state its caller never leaves it in.
+fn untaken() -> EnrollError {
+    EnrollError::Config("the enrollment rules do not cover this request".to_owned())
 }
 
 /// What [`clear`] found.

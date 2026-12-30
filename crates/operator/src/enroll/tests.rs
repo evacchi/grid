@@ -773,6 +773,7 @@ async fn a_certificate_issued_before_a_restart_is_stored_without_asking_again() 
         certificate: cert.cert_pem.clone(),
         ca_certificate: issuer.ca.cert_pem.clone(),
     };
+    held.advance(&store, Event::Send, FAST).await.expect("sent");
     held.issued(&store, &answer, FAST).await.expect("kept");
 
     let outcome = run_flow(&store, &settings).await;
