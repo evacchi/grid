@@ -39,6 +39,7 @@ fips = [
 ]
 
 [dependencies]
+machine = { path = "../machine" }
 grid-fips = { workspace = true, features = ["runtime"], optional = true }
 version.workspace = true
 axum = { workspace = true }

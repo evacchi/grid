@@ -9,6 +9,8 @@
 //! `*` the `GridNetwork` controller writes `Discovered`. `step` holds every rule;
 //! `facts` computes what the rules read from a site.
 
+use machine::step;
+
 use super::{gossip_address_refused, is_declared, needs_probe};
 use crate::{
     cli::Membership,
@@ -270,7 +272,7 @@ use GridSitePhase::{Active, Connecting, Discovered, Left, Pending, Unreachable};
 use Signals::{Dialable, Undialable};
 
 /// The phase `event` moves a site in `phase` to, given `facts`, and why; `None` when `phase` does not take `event`.
-#[deny(unreachable_patterns)]
+#[step]
 pub(super) fn step(phase: &GridSitePhase, event: Event, facts: Facts) -> Option<(GridSitePhase, Reason)> {
     match phase {
         Pending => match (event, facts) {

@@ -55,6 +55,7 @@ futures = { workspace = true }
 clap = { workspace = true, optional = true, features = ["env"] }
 kube = { workspace = true, optional = true }
 k8s-openapi = { workspace = true, optional = true }
+machine = { path = "../machine" }
 pem = { workspace = true, optional = true }
 serde = { workspace = true }
 ring = { workspace = true, optional = true }

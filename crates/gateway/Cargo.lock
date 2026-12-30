@@ -1724,6 +1724,7 @@ name = "grid-signals"
 version = "0.3.2"
 dependencies = [
  "dashmap",
+ "machine",
 ]
 
 [[package]]
@@ -2581,6 +2582,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d4e2a1b977b42ee8b53a2a4adbd1183431c493f1d1960b7ccd893e2f0b9407ba"
 dependencies = [
  "hashbrown 0.17.1",
+]
+
+[[package]]
+name = "machine"
+version = "0.3.2"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]

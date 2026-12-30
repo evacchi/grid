@@ -15,6 +15,8 @@
 //! answer is known. A process that dies while `Sent` or `Resent` therefore reads back
 //! `Unanswered`, and sends the same request again.
 
+use machine::step;
+
 // ---------------------------------------------------------------------------
 // States
 // ---------------------------------------------------------------------------
@@ -183,7 +185,7 @@ pub(super) enum Reason {
 // ---------------------------------------------------------------------------
 
 /// The state `event` moves `state` to, given `facts`, and why; `None` when it does not take `event`.
-#[deny(unreachable_patterns)]
+#[step]
 pub(super) fn step(state: Request, event: Event, facts: Facts) -> Option<(Request, Reason)> {
     match state {
         Absent => None,

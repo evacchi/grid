@@ -977,6 +977,7 @@ dependencies = [
  "http-body-util",
  "k8s-openapi",
  "kube",
+ "machine",
  "openssl",
  "pem",
  "rcgen",
@@ -1494,6 +1495,7 @@ name = "grid-signals"
 version = "0.3.2"
 dependencies = [
  "dashmap",
+ "machine",
 ]
 
 [[package]]
@@ -2820,6 +2822,7 @@ dependencies = [
  "k8s-openapi",
  "kube",
  "kube-runtime",
+ "machine",
  "openssl",
  "openssl-sys",
  "pem",

@@ -14,6 +14,8 @@
 //! `Busy` is a zero while the engine answers. The EPP counts endpoints whose metrics are
 //! fresh, so a saturated engine whose /metrics answers late reads as zero while it serves.
 
+use machine::step;
+
 // ---------------------------------------------------------------------------
 // States
 // ---------------------------------------------------------------------------
@@ -111,7 +113,7 @@ pub(super) enum Reason {
 // ---------------------------------------------------------------------------
 
 /// What a scrape's `count` makes of the endpoints in `state`, given `facts`, and why.
-#[deny(unreachable_patterns)]
+#[step]
 pub(super) fn step(state: Endpoints, count: Count, facts: Facts) -> (Endpoints, Reason) {
     match state {
         Uncounted | Serving => match (count, facts) {

@@ -67,6 +67,7 @@ pub(super) enum History {
 
 /// One site token, by identifier.
 pub(super) mod token {
+    use machine::step;
     use uuid::Uuid;
 
     use super::{
@@ -256,7 +257,7 @@ pub(super) mod token {
     use Token::{Absent, Expired, Live, Spent};
 
     /// The state `event` moves `token` to, given `facts`, and why; `None` when it does not take `event`.
-    #[deny(unreachable_patterns)]
+    #[step]
     pub(super) fn step(token: &Token, event: Event, facts: Facts) -> Option<(Token, Reason)> {
         match token {
             Absent => match (event, facts) {
@@ -337,6 +338,7 @@ pub(super) mod token {
 
 /// One site name.
 pub(super) mod name {
+    use machine::step;
     use uuid::Uuid;
 
     use super::{
@@ -674,7 +676,7 @@ pub(super) mod name {
     use SeedKey::Known;
 
     /// The state `event` moves `name` to, given `facts`, and why.
-    #[deny(unreachable_patterns)]
+    #[step]
     #[expect(clippy::too_many_lines, reason = "one table of rules, a block per state")]
     pub(super) fn step(name: &Name, event: Event, facts: Facts) -> (Name, Reason) {
         match name {

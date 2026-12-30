@@ -13,6 +13,8 @@
 //! Learning also ends without a batch: when it expires, when a complete response omits the
 //! provider, or when its site publishes past it. `Provider::disqualify` does those.
 
+use machine::step;
+
 // ---------------------------------------------------------------------------
 // States
 // ---------------------------------------------------------------------------
@@ -179,7 +181,7 @@ use Payload::{Empty, Unusable};
 use Qualification::{Learning, Unqualified};
 
 /// The state a batch's `event` moves its provider in `state` to, given `facts`, and why.
-#[deny(unreachable_patterns)]
+#[step]
 pub(super) fn step(state: Qualification, event: Event, facts: Facts) -> (Qualification, Reason) {
     match state {
         Unqualified => match (event, facts) {

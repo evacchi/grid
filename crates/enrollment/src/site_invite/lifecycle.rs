@@ -14,6 +14,8 @@
 //!
 //! The token machine in `store::lifecycle` says what the store's row does meanwhile.
 
+use machine::step;
+
 use super::{
     InviteState::{self, Expired, Pending, Ready, Redeemed, Refused, Revoked},
     MintRefusal,
@@ -124,7 +126,7 @@ pub(super) enum Reason {
 // ---------------------------------------------------------------------------
 
 /// The state `event` moves an invite in `state` to, given `facts`, and why; `None` when `state` does not take `event`.
-#[deny(unreachable_patterns)]
+#[step]
 pub(super) fn step(state: InviteState, event: Event, facts: Facts) -> Option<(InviteState, Reason)> {
     match state {
         Pending | Refused(_) => match (event, facts) {
