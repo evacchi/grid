@@ -894,12 +894,201 @@ mod tests {
 
     use super::{History, Key, OptIn, Sign, name, token};
     use crate::store::{
-        Inner, Issued, MemoryStore, StoreError,
+        Inner, Issued, MemoryStore, NewSiteToken, StoreError, TokenRow,
         renewal::{Held, RECORD_SKEW, Refusal, RenewAction, Renewal, SeedRecord, Seeded},
     };
 
     #[test]
+    fn mints_agree_with_the_memory_store() {
+        let mut cases = 0_u32;
+        for (token, name) in states() {
+            for opt_in in OPT_INS {
+                for pin in [token::Pin::Outstanding, token::Pin::Clear] {
+                    for digest in [token::Digest::InUse, token::Digest::Unused] {
+                        for expiry in [token::Expiry::Ahead, token::Expiry::Behind] {
+                            for retry in [token::Retry::Same, token::Retry::Changed] {
+                                let store = holding(token, name, opt_in);
+                                let mut inner = store.snapshot();
+                                if pin == token::Pin::Outstanding {
+                                    hold(&mut inner, row("rival", SITE, store.now().saturating_add(HOUR), opt_in));
+                                }
+                                if digest == token::Digest::InUse && token == token::Token::Absent {
+                                    hold(&mut inner, row(DIGEST, "elsewhere", store.now(), opt_in));
+                                }
+                                let held = inner.tokens.get(&TOKEN).cloned();
+                                store.restore(inner);
+
+                                let expires_at = held.map_or_else(
+                                    || match expiry {
+                                        token::Expiry::Ahead => store.now().saturating_add(HOUR),
+                                        token::Expiry::Behind => store.now().saturating_sub(HOUR),
+                                    },
+                                    |row| row.expires_at,
+                                );
+                                let new = NewSiteToken {
+                                    token_id: Some(TOKEN),
+                                    token_sha256: DIGEST.to_owned(),
+                                    public_key_sha256: None,
+                                    site_name: SITE.to_owned(),
+                                    grid_network_ref: String::new(),
+                                    issued_by: match retry {
+                                        token::Retry::Same => String::new(),
+                                        token::Retry::Changed => "another operator".to_owned(),
+                                    },
+                                    expires_at,
+                                    allow_deleted_name: opt_in == OptIn::Allows,
+                                };
+                                let wanted = match store.mint_site_token(new) {
+                                    Ok(_) if token == token::Token::Absent => token::Reason::Minted,
+                                    Ok(_) => token::Reason::Retried,
+                                    Err(error) => refusal(&error),
+                                };
+
+                                let facts = token::Facts {
+                                    pin,
+                                    digest,
+                                    expiry,
+                                    retry,
+                                    ..token_facts(name, opt_in)
+                                };
+                                let case = format!("{token:?}, {name:?}, {facts:?}");
+                                assert_eq!(
+                                    token::step(&token, token::Event::Mint, facts)
+                                        .map(|next| (next.state, next.reason)),
+                                    Some((held_token(&store), wanted)),
+                                    "{case}"
+                                );
+                                assert_eq!(projected(&store.snapshot()), name, "a mint leaves the name: {case}");
+                                cases = cases.saturating_add(1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 512, "every combination ran");
+    }
+
+    #[test]
+    fn redeems_agree_with_the_memory_store_in_both_machines() {
+        let (certificate, not_after) = leaf();
+        let mut cases = 0_u32;
+        for (token, name) in states() {
+            for opt_in in OPT_INS {
+                for sign in [Sign::Signed, Sign::Failed] {
+                    for history in [History::New, History::Enrolled] {
+                        let store = holding(token, name, opt_in);
+                        let mut inner = store.snapshot();
+                        if history == History::Enrolled {
+                            inner.enrolled_keys.insert(OTHER.to_owned());
+                        }
+                        let mut enrolled = inner.enrolled_keys.clone();
+                        store.restore(inner);
+
+                        let result = store.redeem_and_issue(DIGEST, |_pin| match sign {
+                            Sign::Signed => Ok(cert(OTHER, &certificate)),
+                            Sign::Failed => Err(StoreError::KeyMismatch),
+                        });
+                        let (id, wanted) = match result {
+                            Ok((id, _)) => (id, token::Reason::Redeemed),
+                            Err(error) => (Uuid::nil(), refusal(&error)),
+                        };
+                        let after = store.snapshot();
+
+                        let token_facts = token::Facts {
+                            sign,
+                            history,
+                            ..token_facts(name, opt_in)
+                        };
+                        let name_facts = name::Facts {
+                            token,
+                            opt_in,
+                            sign,
+                            history,
+                            ..base()
+                        };
+                        let enrollment = name::Enrollment {
+                            id,
+                            key: key(OTHER),
+                            not_after,
+                            at: clock(&projected(&after)),
+                        };
+                        let case = format!("{token:?}, {name:?}, {opt_in:?}, {sign:?}, {history:?}");
+                        assert_eq!(
+                            token::step(&token, token::Event::Redeem(id), token_facts)
+                                .map(|next| (next.state, next.reason)),
+                            Some((held_token(&store), wanted)),
+                            "token: {case}"
+                        );
+                        assert_eq!(
+                            name::step(&name, name::Event::Redeem(enrollment), name_facts)
+                                .map(|next| (next.state, next.reason.code())),
+                            Some((projected(&after), wanted.code())),
+                            "name: {case}"
+                        );
+                        if wanted == token::Reason::Redeemed {
+                            enrolled.insert(OTHER.to_owned());
+                        }
+                        assert_eq!(after.enrolled_keys, enrolled, "only a redeem enrolls the key: {case}");
+                        cases = cases.saturating_add(1);
+                    }
+                }
+            }
+        }
+        assert_eq!(cases, 128, "every combination ran");
+    }
+
+    #[test]
+    fn revokes_and_expiry_agree_with_the_memory_store() {
+        for (token, name) in states() {
+            let facts = token_facts(name, OptIn::Refuses);
+
+            let store = holding(token, name, OptIn::Refuses);
+            let wanted = store
+                .revoke_site_token(TOKEN)
+                .map_or_else(|error| refusal(&error), |()| token::Reason::Revoked);
+            assert_eq!(
+                token::step(&token, token::Event::Revoke, facts).map(|next| (next.state, next.reason)),
+                Some((held_token(&store), wanted)),
+                "revoke {token:?}, {name:?}"
+            );
+
+            let aged = holding(token, name, OptIn::Refuses);
+            aged.advance(HOUR.saturating_mul(2));
+            let expired = token::step(&token, token::Event::Expire, facts).map(|next| next.state);
+            assert_eq!(
+                expired.unwrap_or(token),
+                held_token(&aged),
+                "the clock passes {token:?}"
+            );
+            assert_eq!(
+                expired.is_some(),
+                token == token::Token::Live,
+                "only a live token expires"
+            );
+        }
+    }
+
+    #[test]
+    fn deletes_agree_with_the_memory_store() {
+        for (token, name) in states() {
+            let store = holding(token, name, OptIn::Refuses);
+            let wanted = store
+                .delete_enrollment(SITE)
+                .map_or(name::Reason::NotFound, |()| name::Reason::Removed);
+
+            assert_eq!(
+                name::step(&name, name::Event::Delete, base()).map(|next| (next.state, next.reason)),
+                Some((projected(&store.snapshot()), wanted)),
+                "delete {name:?}"
+            );
+            assert_eq!(held_token(&store), token, "a delete leaves the token");
+        }
+    }
+
+    #[test]
     fn renewals_agree_with_the_memory_store() {
+        let (certificate, not_after) = leaf();
         let epoch = OffsetDateTime::UNIX_EPOCH.saturating_add(Duration::days(100));
         let recorded = epoch.saturating_add(Duration::days(1));
         let second = Duration::seconds(1);
@@ -942,7 +1131,7 @@ mod tests {
                                     ..Inner::default()
                                 });
 
-                                let result = store.renew_and_issue(&renewal, || Ok(cert(requested)));
+                                let result = store.renew_and_issue(&renewal, || Ok(cert(requested, &certificate)));
                                 let wanted = match result {
                                     Ok(renewed) if renewed.action == RenewAction::Rotate => name::Reason::Rotated,
                                     Ok(_) => name::Reason::Resigned,
@@ -965,7 +1154,7 @@ mod tests {
                                 };
                                 let request = name::Request {
                                     key: key(requested),
-                                    not_after: None,
+                                    not_after,
                                     at: clock(&after),
                                 };
                                 let before = state(&held, false, None);
@@ -1112,11 +1301,165 @@ mod tests {
         Key([u8::try_from(position).unwrap_or(u8::MAX); 32])
     }
 
-    /// A stand-in for the signed leaf, certifying `key`.
-    fn cert(key: &str) -> Issued {
+    /// The token every case is about.
+    const TOKEN: Uuid = Uuid::from_u128(1);
+
+    /// Its digest.
+    const DIGEST: &str = "digest";
+
+    /// How far from the clock a token expires.
+    const HOUR: Duration = Duration::HOUR;
+
+    /// Both token policies on a deleted name.
+    const OPT_INS: [OptIn; 2] = [OptIn::Allows, OptIn::Refuses];
+
+    /// Every pair of a token state and a name state.
+    fn states() -> Vec<(token::Token, name::Name)> {
+        let at = OffsetDateTime::UNIX_EPOCH;
+        let held = Held::new(Uuid::nil(), CURRENT.to_owned(), None, at);
+        let frozen = Held {
+            frozen: true,
+            ..held.clone()
+        };
+        let names = [
+            name::Name::Free,
+            name::Name::Deleted,
+            state(&held, false, None),
+            state(&frozen, false, None),
+        ];
+
+        [
+            token::Token::Absent,
+            token::Token::Live,
+            token::Token::Expired,
+            token::Token::Spent(Uuid::from_u128(2)),
+        ]
+        .into_iter()
+        .flat_map(|token| names.map(|name| (token, name)))
+        .collect()
+    }
+
+    /// A store holding [`TOKEN`] in `token` and [`SITE`] in `name`.
+    fn holding(token: token::Token, name: name::Name, opt_in: OptIn) -> MemoryStore {
+        let store = MemoryStore::default();
+        let mut inner = Inner::default();
+        match name {
+            name::Name::Free => {},
+            name::Name::Deleted => {
+                inner.deleted_names.insert(SITE.to_owned());
+            },
+            name::Name::Held(record) | name::Name::Frozen(record) => {
+                let held = Held {
+                    frozen: matches!(name, name::Name::Frozen(_)),
+                    ..Held::new(record.id, CURRENT.to_owned(), None, record.recorded_at)
+                };
+                inner.issued_names.insert(SITE.to_owned(), (held, false));
+                inner.enrolled_keys.insert(CURRENT.to_owned());
+            },
+        }
+
+        let live = row(DIGEST, SITE, store.now().saturating_add(HOUR), opt_in);
+        let held = match token {
+            token::Token::Absent => None,
+            token::Token::Live => Some(live),
+            token::Token::Expired => Some(TokenRow {
+                expires_at: store.now().saturating_sub(HOUR),
+                ..live
+            }),
+            token::Token::Spent(enrollment) => Some(TokenRow {
+                redeemed_by: Some(enrollment),
+                ..live
+            }),
+        };
+        if let Some(held) = held {
+            inner.by_digest.insert(held.token_sha256.clone(), TOKEN);
+            inner.tokens.insert(TOKEN, held);
+        }
+
+        store.restore(inner);
+        store
+    }
+
+    /// An unredeemed token row.
+    fn row(digest: &str, site_name: &str, expires_at: OffsetDateTime, opt_in: OptIn) -> TokenRow {
+        TokenRow {
+            token_sha256: digest.to_owned(),
+            public_key_sha256: None,
+            site_name: site_name.to_owned(),
+            grid_network_ref: String::new(),
+            issued_by: String::new(),
+            expires_at,
+            allow_deleted_name: opt_in == OptIn::Allows,
+            redeemed_by: None,
+        }
+    }
+
+    /// Add another token to a store's state.
+    fn hold(inner: &mut Inner, row: TokenRow) {
+        let id = Uuid::new_v4();
+        inner.by_digest.insert(row.token_sha256.clone(), id);
+        inner.tokens.insert(id, row);
+    }
+
+    /// The spec's state for [`TOKEN`] in a store.
+    fn held_token(store: &MemoryStore) -> token::Token {
+        match store.snapshot().tokens.get(&TOKEN) {
+            None => token::Token::Absent,
+            Some(TokenRow {
+                redeemed_by: Some(enrollment),
+                ..
+            }) => token::Token::Spent(*enrollment),
+            Some(row) if row.expires_at > store.now() => token::Token::Live,
+            Some(_) => token::Token::Expired,
+        }
+    }
+
+    /// Token facts for a pinned name and policy; a case sets the others it varies.
+    fn token_facts(name: name::Name, opt_in: OptIn) -> token::Facts {
+        token::Facts {
+            name,
+            opt_in,
+            pin: token::Pin::Clear,
+            digest: token::Digest::Unused,
+            expiry: token::Expiry::Ahead,
+            retry: token::Retry::Same,
+            sign: Sign::Signed,
+            history: History::New,
+        }
+    }
+
+    /// The token rule's name for a store error.
+    fn refusal(error: &StoreError) -> token::Reason {
+        match error {
+            StoreError::NotFound => token::Reason::NotFound,
+            StoreError::NameTaken => token::Reason::NameTaken,
+            StoreError::TokenOutstanding => token::Reason::TokenOutstanding,
+            StoreError::NameDeleted => token::Reason::NameDeleted,
+            StoreError::KeyReused => token::Reason::KeyReused,
+            StoreError::KeyMismatch => token::Reason::SignFailed,
+            StoreError::TokenInvalid => token::Reason::TokenInvalid,
+            StoreError::Backend(message) if message == token::Reason::DigestInUse.message() => {
+                token::Reason::DigestInUse
+            },
+            StoreError::Backend(message) if message == token::Reason::IdInUse.message() => token::Reason::IdInUse,
+            StoreError::Backend(_) | StoreError::Refused(_) => std::process::abort(),
+        }
+    }
+
+    /// A signed certificate and when it expires.
+    fn leaf() -> (String, Option<OffsetDateTime>) {
+        let ca = certs::generate_ca("grid-ca").unwrap_or_else(|_| std::process::abort());
+        let leaf = certs::generate_dns_cert(&ca, SITE, SITE).unwrap_or_else(|_| std::process::abort());
+        let (_from, until) = certs::cert_validity(&leaf.cert_pem).unwrap_or_else(|_| std::process::abort());
+
+        (leaf.cert_pem, Some(until))
+    }
+
+    /// An issued `certificate`, recorded as certifying `key`.
+    fn cert(key: &str, certificate: &str) -> Issued {
         Issued {
             site_name: String::new(),
-            certificate: String::new(),
+            certificate: certificate.to_owned(),
             spiffe_id: String::new(),
             public_key_sha256: key.to_owned(),
         }
