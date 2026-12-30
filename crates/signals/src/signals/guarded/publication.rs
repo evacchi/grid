@@ -13,7 +13,7 @@
 //! Learning also ends without a batch: when it expires, when a complete response omits the
 //! provider, or when its site publishes past it. `Provider::disqualify` does those.
 
-use machine::{Facts, step};
+use machine::{Facts, machine};
 
 // ---------------------------------------------------------------------------
 // States
@@ -172,44 +172,39 @@ pub(super) enum Reason {
 // Rules
 // ---------------------------------------------------------------------------
 
-use Age::{TooOld, Unknown};
-use Capacity::Exceeded;
-use Event::{Publish, Report};
-use Lifetime::New;
-use Order::{Delayed, Repeated, RolledBack};
-use Payload::{Empty, Unusable};
-use Qualification::{Learning, Unqualified};
+machine! {
+    /// The state a batch's `event` moves its provider in `state` to, given `facts`, and why.
+    pub(super) fn step(Qualification, Event, Facts) -> Reason;
 
-/// The state a batch's `event` moves its provider in `state` to, given `facts`, and why.
-#[step]
-pub(super) fn step(state: Qualification, event: Event, facts: Facts) -> (Qualification, Reason) {
-    match state {
-        Unqualified => match (event, facts) {
-            (Publish, Facts { order: Repeated, .. }) => (Unqualified, Reason::Repeated),
-            (Publish, Facts { order: RolledBack, .. }) => (Unqualified, Reason::RolledBack),
-            (Publish, Facts { order: Delayed, .. }) => (Unqualified, Reason::Delayed),
-            (_, Facts { payload: Unusable, .. }) => (Unqualified, Reason::Unusable),
-            (Publish, Facts { payload: Empty, .. }) => (Unqualified, Reason::Emptied),
-            (Publish, Facts { age: Unknown, .. }) => (Unqualified, Reason::AgeUnknown),
-            (Publish, Facts { age: TooOld, .. }) => (Unqualified, Reason::TooOld),
-            (Publish, _) => (Learning, Reason::Started),
-            (Report, Facts { capacity: Exceeded, .. }) => (Unqualified, Reason::TooManyMetrics),
-            (Report, _) => (Unqualified, Reason::Unversioned),
-        },
+    state Unqualified:
+        on Publish:
+            order Repeated          => stay, Repeated
+            order RolledBack        => stay, RolledBack
+            order Delayed           => stay, Delayed
+            payload Unusable        => Unqualified, Unusable
+            payload Empty           => Unqualified, Emptied
+            age Unknown             => Unqualified, AgeUnknown
+            age TooOld              => Unqualified, TooOld
+            otherwise               => Learning, Started
+        on Report:
+            payload Unusable        => Unqualified, Unusable
+            capacity Exceeded       => Unqualified, TooManyMetrics
+            otherwise               => Unqualified, Unversioned
 
-        Learning => match (event, facts) {
-            (Publish, Facts { order: Repeated, .. }) => (Learning, Reason::Repeated),
-            (Publish, Facts { order: RolledBack, .. }) => (Learning, Reason::RolledBack),
-            (Publish, Facts { order: Delayed, .. }) => (Learning, Reason::Delayed),
-            (_, Facts { payload: Unusable, .. }) => (Unqualified, Reason::Unusable),
-            (Publish, Facts { payload: Empty, .. }) => (Unqualified, Reason::Emptied),
-            (Publish, Facts { age: Unknown, .. }) => (Unqualified, Reason::AgeUnknown),
-            (Publish, Facts { age: TooOld, .. }) => (Unqualified, Reason::TooOld),
+    state Learning:
+        on Publish:
+            order Repeated          => stay, Repeated
+            order RolledBack        => stay, RolledBack
+            order Delayed           => stay, Delayed
+            payload Unusable        => Unqualified, Unusable
+            payload Empty           => Unqualified, Emptied
+            age Unknown             => Unqualified, AgeUnknown
+            age TooOld              => Unqualified, TooOld
             // Nothing is carried over, so the metrics always fit.
-            (Publish, Facts { lifetime: New, .. }) => (Learning, Reason::Started),
-            (Publish, Facts { capacity: Exceeded, .. }) => (Unqualified, Reason::TooManyMetrics),
-            (Publish, _) => (Learning, Reason::Continued),
-            (Report, _) => (Unqualified, Reason::RevisionLost),
-        },
-    }
+            lifetime New            => Learning, Started
+            capacity Exceeded       => Unqualified, TooManyMetrics
+            otherwise               => Learning, Continued
+        on Report:
+            payload Unusable        => Unqualified, Unusable
+            otherwise               => Unqualified, RevisionLost
 }
