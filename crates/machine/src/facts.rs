@@ -47,7 +47,8 @@ pub(crate) fn expand(input: &DeriveInput) -> syn::Result<TokenStream> {
     Ok(quote! {
         impl #name {
             /// Every field is named after its type; `#[step]` requires it.
-            const NAMED_BY_TYPE: () = ();
+            #[doc(hidden)]
+            pub const NAMED_BY_TYPE: () = ();
         }
     })
 }

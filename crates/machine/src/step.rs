@@ -38,7 +38,7 @@
 //! ```
 
 use proc_macro2::{Span, TokenStream};
-use quote::{ToTokens as _, quote};
+use quote::{ToTokens as _, quote, quote_spanned};
 use syn::{
     Arm, Expr, FnArg, GenericArgument, Ident, ItemFn, Pat, PathArguments, ReturnType, Type, spanned::Spanned as _,
 };
@@ -109,9 +109,20 @@ pub(crate) fn expand(function: &ItemFn) -> syn::Result<TokenStream> {
     });
     let table = table(vis, &reason_type, &walker.rows, &walker.edges);
     let named = facts_type(function).map(|facts| {
-        quote! {
+        quote_spanned! {facts.span()=>
             /// The facts derive `Facts`: each field is named after its type.
-            const _: () = <#facts>::NAMED_BY_TYPE;
+            const _: () = {
+                /// What facts without the derive resolve to; the derive's own constant wins over it.
+                trait Underived {
+                    /// Fails the build with what to add.
+                    const NAMED_BY_TYPE: () =
+                        panic!("add `#[derive(Facts)]` to the step's facts: each field is named after its type");
+                }
+
+                impl<Facts> Underived for Facts {}
+
+                <#facts>::NAMED_BY_TYPE
+            };
         }
     });
 
