@@ -158,8 +158,9 @@ mod tests {
         super::{
             Issued,
             lifecycle::{
-                History,
-                run::{self, Entry, Stored},
+                History, Key,
+                name::{Name, Origin, Record},
+                run,
             },
         },
         *,
@@ -192,14 +193,50 @@ mod tests {
             .map_or_else(|_| std::process::abort(), |(_after, seeded)| seeded)
     }
 
-    fn stored(held: Option<(&Held, bool)>) -> Stored {
-        held.map_or(Stored::Free, |(held, reserved)| {
-            Stored::Record(Entry {
-                held: held.clone(),
-                reserved,
-                not_after: None,
-            })
-        })
+    fn stored(held: Option<(&Held, bool)>) -> Name {
+        let Some((held, reserved)) = held else {
+            return Name::Free;
+        };
+        let key = |text: &str| Key::parse(text).unwrap_or_else(|_| std::process::abort());
+        let record = Record {
+            id: held.id,
+            origin: if reserved { Origin::Bootstrap } else { Origin::Invite },
+            current: key(&held.current_key),
+            previous: held.previous_key.as_deref().map(key),
+            recorded_at: held.recorded_at,
+            epoch_at: held.epoch_at,
+            not_after: None,
+            generation: held.seed_generation,
+        };
+
+        if held.frozen {
+            Name::Frozen(record)
+        } else {
+            Name::Held(record)
+        }
+    }
+
+    /// A key digest that spells `label`.
+    fn digest(label: &str) -> String {
+        let hex: String = label.bytes().map(|byte| format!("{byte:02x}")).collect();
+        format!("{hex:0<64}")
+    }
+
+    #[test]
+    fn only_lowercase_hex_digests_are_keys() {
+        let digest = digest("k1");
+        assert_eq!(Key::parse(&digest).map(Key::hex).ok(), Some(digest.clone()), "a digest");
+
+        let malformed = [
+            String::new(),
+            digest.to_uppercase().replace('0', "A"),
+            format!("{digest}00"),
+            digest.replacen("6b", "+b", 1),
+            digest.replacen('6', "é", 1),
+        ];
+        for text in malformed {
+            assert!(Key::parse(&text).is_err(), "{text:?} is not a digest");
+        }
     }
 
     fn renewal(presented: &str, requested: &str) -> Renewal {
@@ -213,8 +250,8 @@ mod tests {
     fn issued_at(presented: &str, requested: &str, not_before: OffsetDateTime) -> Renewal {
         Renewal {
             site_name: "site-a".to_owned(),
-            presented_key: presented.to_owned(),
-            requested_key: requested.to_owned(),
+            presented_key: digest(presented),
+            requested_key: digest(requested),
             presented_not_before: not_before,
         }
     }
@@ -266,8 +303,8 @@ mod tests {
     fn held(current: &str, previous: Option<&str>) -> Held {
         Held::new(
             Uuid::nil(),
-            current.to_owned(),
-            previous.map(str::to_owned),
+            digest(current),
+            previous.map(digest),
             OffsetDateTime::now_utc(),
         )
     }
@@ -342,7 +379,7 @@ mod tests {
     fn seeds() {
         let seed = |generation| SeedRecord {
             site_name: "hub".to_owned(),
-            key_sha256: "kb".to_owned(),
+            key_sha256: digest("kb"),
             generation,
             issued_at: OffsetDateTime::now_utc(),
         };
@@ -364,7 +401,7 @@ mod tests {
         assert_eq!(
             seed_decision(Some((&applied, true)), &seed(6)),
             Seeded::Reset {
-                replaced_key: "k1".to_owned()
+                replaced_key: digest("k1")
             },
             "newer seed"
         );

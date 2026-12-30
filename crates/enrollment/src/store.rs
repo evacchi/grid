@@ -12,7 +12,7 @@ use std::{
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use self::lifecycle::run::Stored;
+use self::lifecycle::{Key, name::Name};
 
 mod lifecycle;
 #[cfg(test)]
@@ -379,10 +379,10 @@ struct Inner {
     by_digest: HashMap<String, Uuid>,
 
     /// Every name with a record or a deleted one.
-    names: HashMap<String, Stored>,
+    names: HashMap<String, Name>,
 
     /// Every key ever enrolled, never removed.
-    enrolled_keys: HashSet<String>,
+    enrolled_keys: HashSet<Key>,
 
     /// The fingerprint of the grid CA these records belong to.
     ca_fingerprint: Option<String>,
@@ -506,16 +506,9 @@ impl MemoryStore {
     /// Read a record under the lock.
     fn enrollment(&self, site_name: &str) -> Result<Option<EnrollmentRecord>, StoreError> {
         let inner = self.inner.lock().map_err(|_poisoned| poisoned())?;
-        let Some(Stored::Record(entry)) = inner.names.get(site_name) else {
-            return Ok(None);
-        };
-        let held = entry.held.clone();
-
-        Ok(Some(EnrollmentRecord {
-            renewed_at: (held.recorded_at > held.epoch_at).then_some(held.recorded_at),
-            not_after: entry.not_after,
-            reserved: entry.reserved,
-            held,
+        Ok(inner.names.get(site_name).and_then(|name| {
+            let renewed = name.record().filter(|record| record.recorded_at > record.epoch_at);
+            name.enrollment(renewed.map(|record| record.recorded_at))
         }))
     }
 

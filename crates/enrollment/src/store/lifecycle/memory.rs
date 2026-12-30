@@ -4,8 +4,8 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::{
-    History, OptIn, Sign, name,
-    run::{self, Keys, Stored, untaken},
+    History, Key, OptIn, Sign, name,
+    run::{self, untaken},
     token,
 };
 use crate::store::{Inner, Issued, NewSiteToken, Pin, Renewal, Renewed, SeedRecord, Seeded, StoreError, TokenRow};
@@ -40,10 +40,7 @@ impl Inner {
             } else {
                 token::Retry::Changed
             },
-            ..token_facts(
-                Keys::default().name(&self.stored(&new.site_name)),
-                opt_in(new.allow_deleted_name),
-            )
+            ..token_facts(self.name(&new.site_name), opt_in(new.allow_deleted_name))
         };
 
         let next = token::step(&state(row, now), token::Event::Mint, facts).ok_or_else(untaken)?;
@@ -75,10 +72,7 @@ impl Inner {
             site_name: row.token.site_name.clone(),
             public_key_sha256: row.token.public_key_sha256.clone(),
         });
-        let before = pin.as_ref().map_or(Stored::Free, |pin| self.stored(&pin.site_name));
-
-        let mut keys = Keys::default();
-        let name = keys.name(&before);
+        let name = pin.as_ref().map_or(name::Name::Free, |pin| self.name(&pin.site_name));
         let id = Uuid::new_v4();
         let step = |signed, history| {
             let facts = token::Facts {
@@ -97,11 +91,12 @@ impl Inner {
         let pin = pin.ok_or_else(untaken)?;
         let issued = sign(&pin)?;
 
-        let history = self.history(&issued.public_key_sha256);
+        let key = Key::parse(&issued.public_key_sha256)?;
+        let history = self.history(key);
         let next_token = step(Sign::Signed, history)?;
         let event = name::Event::Redeem(name::Enrollment {
             id,
-            key: keys.key(&issued.public_key_sha256),
+            key,
             not_after: issued.not_after(),
             at: now,
         });
@@ -114,7 +109,7 @@ impl Inner {
         };
         let next_name = name::step(&name, event, facts).ok_or_else(untaken)?;
 
-        self.put(&pin.site_name, keys.stored(next_name.state)?);
+        self.put(&pin.site_name, next_name.state);
         self.keep(token_id, next_token.state);
         if next_token.reason != token::Reason::Redeemed {
             return Err(refused(next_token.reason));
@@ -145,9 +140,8 @@ impl Inner {
     where
         F: FnOnce() -> Result<Issued, StoreError>,
     {
-        let before = self.stored(&renewal.site_name);
-        let history = self.history(&renewal.requested_key);
-        let ran = run::renew(&before, renewal, (history, now), sign)?;
+        let history = self.history(Key::parse(&renewal.requested_key)?);
+        let ran = run::renew(&self.name(&renewal.site_name), renewal, (history, now), sign)?;
 
         self.put(&renewal.site_name, ran.after);
         ran.result
@@ -155,7 +149,7 @@ impl Inner {
 
     /// Apply a seed to a name.
     pub(in crate::store) fn seed(&mut self, seed: &SeedRecord, now: OffsetDateTime) -> Result<Seeded, StoreError> {
-        let (after, seeded) = run::seed(&self.stored(&seed.site_name), seed, now)?;
+        let (after, seeded) = run::seed(&self.name(&seed.site_name), seed, now)?;
 
         self.put(&seed.site_name, after);
         Ok(seeded)
@@ -163,11 +157,9 @@ impl Inner {
 
     /// Delete a name's record.
     pub(in crate::store) fn delete(&mut self, site_name: &str) -> Result<(), StoreError> {
-        let before = self.stored(site_name);
-        let mut keys = Keys::default();
-        let next = name::step(&keys.name(&before), name::Event::Delete, run::name_facts()).ok_or_else(untaken)?;
+        let next = name::step(&self.name(site_name), name::Event::Delete, run::name_facts()).ok_or_else(untaken)?;
 
-        self.put(site_name, keys.stored(next.state)?);
+        self.put(site_name, next.state);
         if next.reason != name::Reason::Removed {
             return Err(StoreError::NotFound);
         }
@@ -175,17 +167,17 @@ impl Inner {
     }
 
     /// Read a name.
-    fn stored(&self, site_name: &str) -> Stored {
-        self.names.get(site_name).cloned().unwrap_or(Stored::Free)
+    fn name(&self, site_name: &str) -> name::Name {
+        self.names.get(site_name).copied().unwrap_or(name::Name::Free)
     }
 
     /// Write a name, and its current key to the enrolled history.
-    fn put(&mut self, site_name: &str, name: Stored) {
-        if let Stored::Record(entry) = &name {
-            self.enrolled_keys.insert(entry.held.current_key.clone());
+    fn put(&mut self, site_name: &str, name: name::Name) {
+        if let Some(record) = name.record() {
+            self.enrolled_keys.insert(record.current);
         }
         // A free name has nothing to keep, and no rule frees a name that had a record.
-        if name != Stored::Free {
+        if name != name::Name::Free {
             self.names.insert(site_name.to_owned(), name);
         }
     }
@@ -223,8 +215,8 @@ impl Inner {
     }
 
     /// Whether a key was enrolled before.
-    fn history(&self, key_sha256: &str) -> History {
-        if self.enrolled_keys.contains(key_sha256) {
+    fn history(&self, key: Key) -> History {
+        if self.enrolled_keys.contains(&key) {
             History::Enrolled
         } else {
             History::New

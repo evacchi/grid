@@ -806,7 +806,7 @@ async fn a_freeze_does_not_mark_the_record_renewed() {
         .expect("enroll");
 
     let forked = store
-        .renew_and_issue(&renewal(&site, &key('x'), &key('b')), || resign(&site))
+        .renew_and_issue(&renewal(&site, &key('d'), &key('b')), || resign(&site))
         .await;
     assert!(
         matches!(forked, Err(StoreError::Refused(enrollment::Refusal::Forked))),

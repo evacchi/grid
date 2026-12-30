@@ -24,9 +24,9 @@ pub(super) mod run;
 #[cfg(test)]
 mod tests;
 
-/// A public key, by its place among those the step sees; only equality matters.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct Key(pub(super) usize);
+/// A public key, as its SHA-256.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) struct Key([u8; 32]);
 
 /// Whether the token may enroll a name whose enrollment was deleted.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -339,7 +339,7 @@ pub(super) mod name {
 
     /// Where a name is.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub(super) enum Name {
+    pub(in crate::store) enum Name {
         /// No record, never deleted.
         Free,
 
@@ -357,35 +357,35 @@ pub(super) mod name {
 
     /// A name's enrollment record.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub(super) struct Record {
+    pub(in crate::store) struct Record {
         /// The record's identifier, kept across renewals and seed resets.
-        pub(super) id: Uuid,
+        pub(in crate::store) id: Uuid,
 
         /// Who created the record.
-        pub(super) origin: Origin,
+        pub(in crate::store) origin: Origin,
 
         /// The key the latest issued leaf certifies.
-        pub(super) current: Key,
+        pub(in crate::store) current: Key,
 
         /// The key it replaced, kept so a renewal whose response was lost can retry.
-        pub(super) previous: Option<Key>,
+        pub(in crate::store) previous: Option<Key>,
 
         /// When the record last took a new key.
-        pub(super) recorded_at: OffsetDateTime,
+        pub(in crate::store) recorded_at: OffsetDateTime,
 
         /// When this incarnation of the record began: its insert, or a seed reset.
-        pub(super) epoch_at: OffsetDateTime,
+        pub(in crate::store) epoch_at: OffsetDateTime,
 
         /// When the latest certificate issued for the name expires.
-        pub(super) not_after: Option<OffsetDateTime>,
+        pub(in crate::store) not_after: Option<OffsetDateTime>,
 
         /// The last bootstrap seed applied.
-        pub(super) generation: Option<u64>,
+        pub(in crate::store) generation: Option<u64>,
     }
 
     /// Who created a record; fixed for the record's life.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub(super) enum Origin {
+    pub(in crate::store) enum Origin {
         /// A redeemed token.
         Invite,
 

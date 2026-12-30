@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 
 use time::{Duration, OffsetDateTime};
 
-use super::{Inner, Issued, MemoryStore, NewSiteToken, Renewal, SeedRecord, StoreError, Stored, renewal::RECORD_SKEW};
+use super::{Inner, Issued, MemoryStore, NewSiteToken, Renewal, SeedRecord, StoreError, renewal::RECORD_SKEW};
 
 /// Leaf lifetime.
 const LIFETIME: Duration = Duration::days(30);
@@ -135,10 +135,8 @@ impl World {
     }
 
     fn record(&self, name: &str) -> Option<(super::Held, bool)> {
-        match self.store.snapshot().names.get(name) {
-            Some(Stored::Record(entry)) => Some((entry.held.clone(), entry.reserved)),
-            Some(Stored::Free | Stored::Deleted) | None => None,
-        }
+        let record = self.store.enrollment(name).expect("read a record")?;
+        Some((record.held, record.reserved))
     }
 
     fn frozen(&self, name: &str) -> bool {

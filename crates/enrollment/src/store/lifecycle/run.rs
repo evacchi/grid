@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! store reads       run                               store writes
-//! Stored ---------> name::step(state, event, facts) -> Stored, result
+//! Name -----------> name::step(state, event, facts) -> Name, result
 //!                        | SignFailed?
 //!                        +--> sign, then step again
 //! ```
@@ -15,41 +15,15 @@ use uuid::Uuid;
 
 use super::{History, Key, OptIn, Sign, name, token::Token};
 use crate::store::{
-    Held, Issued, Refusal, RenewAction, Renewal, Renewed, SeedRecord, Seeded, StoreError, renewal::RECORD_SKEW,
+    EnrollmentRecord, Held, Issued, Refusal, RenewAction, Renewal, Renewed, SeedRecord, Seeded, StoreError,
+    renewal::RECORD_SKEW,
 };
-
-/// A name as a store keeps it.
-#[derive(Clone, Debug, Eq, PartialEq)]
-#[expect(clippy::large_enum_variant, reason = "short-lived: one per request")]
-pub(in crate::store) enum Stored {
-    /// No record, and none deleted as far as the store read.
-    Free,
-
-    /// No record, deleted before.
-    Deleted,
-
-    /// A record.
-    Record(Entry),
-}
-
-/// A name's record as a store keeps it.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(in crate::store) struct Entry {
-    /// The record renewal reads.
-    pub(in crate::store) held: Held,
-
-    /// Whether bootstrap issues the name.
-    pub(in crate::store) reserved: bool,
-
-    /// When the latest certificate issued for the name expires.
-    pub(in crate::store) not_after: Option<OffsetDateTime>,
-}
 
 /// What a request did to a name.
 #[derive(Debug)]
 pub(in crate::store) struct Ran<T> {
     /// The name as the store must keep it, whatever the result.
-    pub(in crate::store) after: Stored,
+    pub(in crate::store) after: name::Name,
 
     /// What the caller is told.
     pub(in crate::store) result: Result<T, StoreError>,
@@ -57,7 +31,7 @@ pub(in crate::store) struct Ran<T> {
 
 /// Renew a certificate for `before`, signing only when the rules reach it.
 pub(in crate::store) fn renew<F>(
-    before: &Stored,
+    before: &name::Name,
     renewal: &Renewal,
     (history, at): (History, OffsetDateTime),
     sign: F,
@@ -65,16 +39,20 @@ pub(in crate::store) fn renew<F>(
 where
     F: FnOnce() -> Result<Issued, StoreError>,
 {
-    let mut keys = Keys::default();
-    let name = keys.name(before);
-    let key = keys.key(&renewal.requested_key);
+    let key = Key::parse(&renewal.requested_key)?;
+    let presented = Key::parse(&renewal.presented_key)?;
+    let read = renew_facts(before, (presented, key), renewal.presented_not_before);
     let step = |signed, not_after| {
+        let facts = name::Facts {
+            sign: signed,
+            history,
+            ..read
+        };
         let event = name::Event::Renew(name::Request { key, not_after, at });
-        name::step(&name, event, renew_facts(before, renewal, (history, signed))).ok_or_else(untaken)
+        name::step(before, event, facts).ok_or_else(untaken)
     };
 
     let unsigned = step(Sign::Failed, None)?;
-    let after = keys.stored(unsigned.state)?;
     let answer = if unsigned.reason == name::Reason::SignFailed {
         sign()
     } else {
@@ -84,7 +62,7 @@ where
         Ok(issued) => issued,
         Err(error) => {
             return Ok(Ran {
-                after,
+                after: unsigned.state,
                 result: Err(error),
             });
         },
@@ -98,16 +76,14 @@ where
     } else {
         return Err(refused(signed.reason));
     };
-    let Stored::Record(entry) = before else {
-        return Err(untaken());
-    };
+    let record = before.record().ok_or_else(untaken)?;
 
     Ok(Ran {
-        after: keys.stored(signed.state)?,
+        after: signed.state,
         result: Ok(Renewed {
-            id: entry.held.id,
+            id: record.id,
             action,
-            replaced_key: entry.held.current_key.clone(),
+            replaced_key: record.current.hex(),
             issued,
         }),
     })
@@ -115,25 +91,24 @@ where
 
 /// Apply a seed to `before`.
 pub(in crate::store) fn seed(
-    before: &Stored,
+    before: &name::Name,
     seed: &SeedRecord,
     at: OffsetDateTime,
-) -> Result<(Stored, Seeded), StoreError> {
-    let mut keys = Keys::default();
-    let name = keys.name(before);
+) -> Result<(name::Name, Seeded), StoreError> {
+    let key = Key::parse(&seed.key_sha256)?;
     let event = name::Event::Seed(name::Seeding {
         id: Uuid::new_v4(),
-        key: keys.key(&seed.key_sha256),
+        key,
         generation: seed.generation,
         issued_at: seed.issued_at,
         at,
     });
-    let next = name::step(&name, event, seed_facts(before, seed)).ok_or_else(untaken)?;
+    let next = name::step(before, event, seed_facts(before, (key, seed.generation))).ok_or_else(untaken)?;
 
-    let seeded = match (next.reason, before) {
+    let seeded = match (next.reason, before.record()) {
         (name::Reason::Registered, _) => Seeded::Registered,
-        (name::Reason::Reset, Stored::Record(entry)) => Seeded::Reset {
-            replaced_key: entry.held.current_key.clone(),
+        (name::Reason::Reset, Some(record)) => Seeded::Reset {
+            replaced_key: record.current.hex(),
         },
         (name::Reason::Acknowledged, _) => Seeded::Acknowledged,
         (name::Reason::SeedUnchanged, _) => Seeded::Unchanged,
@@ -142,81 +117,59 @@ pub(in crate::store) fn seed(
         _ => return Err(untaken()),
     };
 
-    Ok((keys.stored(next.state)?, seeded))
+    Ok((next.state, seeded))
 }
 
-/// The key texts one step sees; the rules get each text's place.
-#[derive(Default)]
-pub(super) struct Keys<'text>(Vec<&'text str>);
+impl Key {
+    /// Read the lowercase hex a store or a request spells a key in.
+    pub(in crate::store) fn parse(text: &str) -> Result<Self, StoreError> {
+        let mut bytes = [0; 32];
+        for (place, byte) in bytes.iter_mut().enumerate() {
+            let start = place.saturating_mul(2);
+            *byte = text
+                .get(start..start.saturating_add(2))
+                .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+                .ok_or_else(malformed)?;
+        }
 
-impl<'text> Keys<'text> {
-    /// The rules' key for `text`; equal texts are one key.
-    pub(super) fn key(&mut self, text: &'text str) -> Key {
-        let place = self.0.iter().position(|&known| known == text).unwrap_or_else(|| {
-            self.0.push(text);
-            self.0.len().saturating_sub(1)
-        });
-
-        Key(place)
+        // Only the spelling `hex` writes is a key: no sign, upper case or trailing text.
+        let key = Self(bytes);
+        (key.hex() == text).then_some(key).ok_or_else(malformed)
     }
 
-    /// The rules' state for a stored name.
-    pub(super) fn name(&mut self, stored: &'text Stored) -> name::Name {
-        let entry = match stored {
-            Stored::Free => return name::Name::Free,
-            Stored::Deleted => return name::Name::Deleted,
-            Stored::Record(entry) => entry,
-        };
-        let held = &entry.held;
-        let record = name::Record {
-            id: held.id,
-            origin: if entry.reserved {
-                name::Origin::Bootstrap
-            } else {
-                name::Origin::Invite
-            },
-            current: self.key(&held.current_key),
-            previous: held.previous_key.as_deref().map(|text| self.key(text)),
-            recorded_at: held.recorded_at,
-            epoch_at: held.epoch_at,
-            not_after: entry.not_after,
-            generation: held.seed_generation,
-        };
+    /// The lowercase hex [`Self::parse`] reads.
+    pub(in crate::store) fn hex(self) -> String {
+        self.0.iter().map(|byte| format!("{byte:02x}")).collect()
+    }
+}
 
-        if held.frozen {
-            name::Name::Frozen(record)
-        } else {
-            name::Name::Held(record)
+impl name::Name {
+    /// The name's record, if it has one.
+    pub(in crate::store) fn record(&self) -> Option<&name::Record> {
+        match self {
+            Self::Free | Self::Deleted => None,
+            Self::Held(record) | Self::Frozen(record) => Some(record),
         }
     }
 
-    /// The name a store keeps for the rules' state.
-    pub(super) fn stored(&self, name: name::Name) -> Result<Stored, StoreError> {
-        let (record, frozen) = match name {
-            name::Name::Free => return Ok(Stored::Free),
-            name::Name::Deleted => return Ok(Stored::Deleted),
-            name::Name::Held(record) => (record, false),
-            name::Name::Frozen(record) => (record, true),
-        };
+    /// The record as a grid-admin reads it, given when it last took a new key.
+    pub(in crate::store) fn enrollment(&self, renewed_at: Option<OffsetDateTime>) -> Option<EnrollmentRecord> {
+        let record = self.record()?;
 
-        Ok(Stored::Record(Entry {
+        Some(EnrollmentRecord {
             held: Held {
                 id: record.id,
-                current_key: self.text(record.current)?,
-                previous_key: record.previous.map(|key| self.text(key)).transpose()?,
+                current_key: record.current.hex(),
+                previous_key: record.previous.map(Key::hex),
                 recorded_at: record.recorded_at,
                 epoch_at: record.epoch_at,
-                frozen,
+                frozen: matches!(self, Self::Frozen(_)),
                 seed_generation: record.generation,
             },
             reserved: record.origin == name::Origin::Bootstrap,
+            renewed_at,
             not_after: record.not_after,
-        }))
-    }
-
-    /// The text [`Self::key`] took.
-    fn text(&self, key: Key) -> Result<String, StoreError> {
-        self.0.get(key.0).map(|&text| text.to_owned()).ok_or_else(untaken)
+        })
     }
 }
 
@@ -240,37 +193,36 @@ pub(super) fn untaken() -> StoreError {
     StoreError::Backend("the lifecycle rules do not cover this request".to_owned())
 }
 
-/// What the renew rules read.
-fn renew_facts(before: &Stored, renewal: &Renewal, (history, sign): (History, Sign)) -> name::Facts {
-    let facts = name::Facts {
-        sign,
-        history,
-        ..name_facts()
-    };
-    let Stored::Record(Entry { held, .. }) = before else {
-        return facts;
-    };
-    let (presented, requested) = (&renewal.presented_key, &renewal.requested_key);
+/// A key that is not lowercase hex SHA-256, which no store or request writes.
+fn malformed() -> StoreError {
+    StoreError::Backend("a key is not a SHA-256 digest".to_owned())
+}
 
-    let connects_with = if *presented == held.current_key {
+/// What the renew rules read, but for signing and the enrolled history.
+fn renew_facts(before: &name::Name, (presented, requested): (Key, Key), not_before: OffsetDateTime) -> name::Facts {
+    let Some(record) = before.record() else {
+        return name_facts();
+    };
+
+    let connects_with = if presented == record.current {
         name::ConnectsWith::Current
-    } else if held.previous_key.as_ref() == Some(presented) {
+    } else if Some(presented) == record.previous {
         name::ConnectsWith::Previous
     } else {
         name::ConnectsWith::Stray
     };
     let asks_for = if requested == presented {
         name::AsksFor::SameKey
-    } else if *requested == held.current_key {
+    } else if requested == record.current {
         name::AsksFor::Current
-    } else if held.previous_key.as_ref() == Some(requested) {
+    } else if Some(requested) == record.previous {
         name::AsksFor::Previous
     } else {
         name::AsksFor::Other
     };
-    let leaf = if renewal.presented_not_before.saturating_add(RECORD_SKEW) < held.epoch_at {
+    let leaf = if not_before.saturating_add(RECORD_SKEW) < record.epoch_at {
         name::Leaf::BeforeEpoch
-    } else if renewal.presented_not_before > held.recorded_at.saturating_add(RECORD_SKEW) {
+    } else if not_before > record.recorded_at.saturating_add(RECORD_SKEW) {
         name::Leaf::AfterRecord
     } else {
         name::Leaf::Within
@@ -280,24 +232,23 @@ fn renew_facts(before: &Stored, renewal: &Renewal, (history, sign): (History, Si
         connects_with,
         asks_for,
         leaf,
-        ..facts
+        ..name_facts()
     }
 }
 
 /// What the seed rules read.
-fn seed_facts(before: &Stored, seed: &SeedRecord) -> name::Facts {
-    let Stored::Record(Entry { held, .. }) = before else {
+fn seed_facts(before: &name::Name, (key, generation): (Key, u64)) -> name::Facts {
+    let Some(record) = before.record() else {
         return name_facts();
     };
-    let known = held.current_key == seed.key_sha256 || held.previous_key.as_ref() == Some(&seed.key_sha256);
 
     name::Facts {
-        seed_age: match held.seed_generation {
-            Some(applied) if applied > seed.generation => name::SeedAge::Older,
-            Some(applied) if applied == seed.generation => name::SeedAge::Same,
+        seed_age: match record.generation {
+            Some(applied) if applied > generation => name::SeedAge::Older,
+            Some(applied) if applied == generation => name::SeedAge::Same,
             _ => name::SeedAge::Newer,
         },
-        seed_key: if known {
+        seed_key: if key == record.current || Some(key) == record.previous {
             name::SeedKey::Known
         } else {
             name::SeedKey::Unknown

@@ -10,14 +10,10 @@ use sqlx::PgPool;
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
-use super::{
-    History, Key, OptIn, Sign, name,
-    run::{Entry, Stored},
-    token,
-};
+use super::{History, Key, OptIn, Sign, name, token};
 use crate::store::{
     Inner, Issued, MemoryStore, NewSiteToken, Store, StoreError, TokenRow,
-    renewal::{Held, RECORD_SKEW, Refusal, RenewAction, Renewal, SeedRecord, Seeded},
+    renewal::{RECORD_SKEW, Refusal, RenewAction, Renewal, SeedRecord, Seeded},
 };
 
 #[tokio::test]
@@ -140,7 +136,7 @@ async fn redeems(backend: &Backend) -> u32 {
                     case.enroll(OTHER).await;
                 }
 
-                let signed = signing(sign, &case.text(OTHER), &certificate);
+                let signed = signing(sign, &case.digest(OTHER), &certificate);
                 let result = case
                     .store
                     .redeem_and_issue(&case.text("digest"), move |_pin| signed)
@@ -290,11 +286,11 @@ async fn renewals(backend: &Backend) -> u32 {
 
                     let renewal = Renewal {
                         site_name: case.site.clone(),
-                        presented_key: case.text(presented),
-                        requested_key: case.text(requested),
+                        presented_key: case.digest(presented),
+                        requested_key: case.digest(requested),
                         presented_not_before,
                     };
-                    let signed = signing(sign, &case.text(requested), certificate);
+                    let signed = signing(sign, &case.digest(requested), certificate);
                     let wanted = renewed(case.store.renew_and_issue(&renewal, move || signed).await);
                     let after = case.name().await;
 
@@ -370,7 +366,7 @@ async fn seeded(backend: &Backend, world: World, (label, generation): (&'static 
     let case = Case::new(backend, world).await;
     let seed = SeedRecord {
         site_name: case.site.clone(),
-        key_sha256: case.text(label),
+        key_sha256: case.digest(label),
         generation,
         issued_at: epoch().saturating_add(Duration::days(7)),
     };
@@ -533,6 +529,11 @@ impl Case {
         format!("{}-{label}", self.prefix)
     }
 
+    /// The digest this case stores for the key `label`.
+    fn digest(&self, label: &str) -> String {
+        format!("{}{:0>32}", self.prefix, position(label))
+    }
+
     /// An expiry of this case that has passed.
     fn lapsed(&self) -> OffsetDateTime {
         self.expires_at.saturating_sub(Duration::HOUR.saturating_mul(2))
@@ -605,24 +606,24 @@ impl Case {
             name::Name::Held(record) | name::Name::Frozen(record) => record,
         };
         let frozen = matches!(self.before, name::Name::Frozen(_));
-        let current = self.text(label(record.current));
-        let previous = record.previous.map(|previous| self.text(label(previous)));
+        let current = self.digest(label(record.current));
+        let previous = record.previous.map(|previous| self.digest(label(previous)));
         let reserved = record.origin == name::Origin::Bootstrap;
         self.enroll(label(record.current)).await;
 
         let Some(pool) = &self.pool else {
-            let held = Held {
-                epoch_at: record.epoch_at,
-                frozen,
-                seed_generation: record.generation,
-                ..Held::new(record.id, current, previous, record.recorded_at)
+            let parse = |text: &str| Key::parse(text).expect("a digest");
+            let stored = name::Record {
+                current: parse(&current),
+                previous: previous.as_deref().map(parse),
+                ..record
             };
-            let entry = Entry {
-                held,
-                reserved,
-                not_after: record.not_after,
+            let name = if frozen {
+                name::Name::Frozen(stored)
+            } else {
+                name::Name::Held(stored)
             };
-            self.edit(|inner| inner.names.extend([(self.site.clone(), Stored::Record(entry))]));
+            self.edit(|inner| inner.names.extend([(self.site.clone(), name)]));
             return;
         };
 
@@ -650,7 +651,7 @@ impl Case {
     /// Record the name as deleted.
     async fn put_deleted(&self) {
         let Some(pool) = &self.pool else {
-            return self.edit(|inner| inner.names.extend([(self.site.clone(), Stored::Deleted)]));
+            return self.edit(|inner| inner.names.extend([(self.site.clone(), name::Name::Deleted)]));
         };
 
         sqlx::query("INSERT INTO deleted_site_names (site_name) VALUES ($1)")
@@ -663,11 +664,11 @@ impl Case {
     /// Add a key to the enrolled history.
     async fn enroll(&self, label: &str) {
         let Some(pool) = &self.pool else {
-            return self.edit(|inner| inner.enrolled_keys.extend([self.text(label)]));
+            return self.edit(|inner| inner.enrolled_keys.extend(Key::parse(&self.digest(label))));
         };
 
         sqlx::query("INSERT INTO enrolled_keys (public_key_sha256, site_name) VALUES ($1, '') ON CONFLICT DO NOTHING")
-            .bind(self.text(label))
+            .bind(self.digest(label))
             .execute(pool)
             .await
             .expect("store a key");
@@ -741,7 +742,7 @@ impl Case {
     /// Whether the name is recorded as deleted.
     async fn is_deleted(&self) -> bool {
         let Some(pool) = &self.pool else {
-            return self.memory().snapshot().names.get(&self.site) == Some(&Stored::Deleted);
+            return self.memory().snapshot().names.get(&self.site) == Some(&name::Name::Deleted);
         };
 
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM deleted_site_names WHERE site_name = $1)")
@@ -754,11 +755,15 @@ impl Case {
     /// Whether a key is in the enrolled history.
     async fn is_enrolled(&self, label: &str) -> bool {
         let Some(pool) = &self.pool else {
-            return self.memory().snapshot().enrolled_keys.contains(&self.text(label));
+            return self
+                .memory()
+                .snapshot()
+                .enrolled_keys
+                .contains(&Key::parse(&self.digest(label)).expect("a digest"));
         };
 
         sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM enrolled_keys WHERE public_key_sha256 = $1)")
-            .bind(self.text(label))
+            .bind(self.digest(label))
             .fetch_one(pool)
             .await
             .expect("read a key")
@@ -766,10 +771,10 @@ impl Case {
 
     /// The spec's key for one this case stored.
     fn key_of(&self, text: &str) -> Key {
-        key(text
-            .strip_prefix(&self.prefix)
-            .and_then(|rest| rest.strip_prefix('-'))
-            .unwrap_or_default())
+        KEYS.into_iter()
+            .find(|label| self.digest(label) == text)
+            .map(key)
+            .expect("a key of this case")
     }
 
     /// The memory store under test.
@@ -822,9 +827,14 @@ fn pairs() -> Vec<(&'static str, &'static str)> {
         .collect()
 }
 
-/// The spec's key for a label: its position in [`KEYS`].
+/// A label's position in [`KEYS`].
+fn position(label: &str) -> usize {
+    KEYS.iter().position(|&known| known == label).unwrap_or(KEYS.len())
+}
+
+/// The spec's key for a label, the same in every case.
 fn key(label: &str) -> Key {
-    Key(KEYS.iter().position(|&known| known == label).unwrap_or(KEYS.len()))
+    Key::parse(&format!("{:0>64}", position(label))).expect("a digest")
 }
 
 /// The label [`key`] was made from.

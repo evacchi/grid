@@ -9,10 +9,11 @@ use sqlx::{PgPool, Row as _};
 use uuid::Uuid;
 
 use super::{
-    Held, Issued, NewSiteToken, Pin, Refusal, RenewAction, Renewal, Renewed, SeedRecord, Seeded, StoreError,
+    Issued, NewSiteToken, Pin, Refusal, RenewAction, Renewal, Renewed, SeedRecord, Seeded, StoreError,
     lifecycle::{
-        History,
-        run::{self, Entry, Stored},
+        History, Key,
+        name::{Name, Origin, Record},
+        run,
     },
 };
 
@@ -311,7 +312,7 @@ impl PgStore {
 
     /// The name, its record locked for this transaction. A renewal or a seed treats a
     /// deleted name as a free one, so the deleted names are not read.
-    async fn locked(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, site_name: &str) -> Result<Stored, StoreError> {
+    async fn locked(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>, site_name: &str) -> Result<Name, StoreError> {
         let row = sqlx::query(
             "SELECT id, public_key_sha256, previous_public_key_sha256, frozen_at IS NOT NULL AS frozen,
                     reserved, seed_generation, epoch_at, COALESCE(renewed_at, issued_at) AS recorded_at, not_after
@@ -323,15 +324,7 @@ impl PgStore {
         .fetch_optional(&mut **tx)
         .await
         .map_err(backend)?;
-        let Some(row) = row else {
-            return Ok(Stored::Free);
-        };
-
-        Ok(Stored::Record(Entry {
-            held: held_from(&row).map_err(backend)?,
-            reserved: row.try_get("reserved").map_err(backend)?,
-            not_after: row.try_get("not_after").map_err(backend)?,
-        }))
+        row.map_or(Ok(Name::Free), |row| name_from(&row))
     }
 
     /// Whether a key was enrolled before, and the database's clock. Read after
@@ -360,18 +353,17 @@ impl PgStore {
     async fn write(
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         site_name: &str,
-        (before, after): (&Stored, &Stored),
+        (before, after): (&Name, &Name),
     ) -> Result<(), StoreError> {
-        let Stored::Record(entry) = after else {
+        let Some(record) = after.record() else {
             return Ok(());
         };
         if before == after {
             return Ok(());
         }
 
-        let held = &entry.held;
-        let generation = held.seed_generation.map(i64::try_from).transpose().map_err(backend)?;
-        let written = if matches!(before, Stored::Record(_)) {
+        let generation = record.generation.map(i64::try_from).transpose().map_err(backend)?;
+        let written = if before.record().is_some() {
             // `renewed_at` stays unset until the record takes a new key.
             sqlx::query(
                 "UPDATE site_enrollments
@@ -382,13 +374,13 @@ impl PgStore {
                   WHERE site_name = $1",
             )
             .bind(site_name)
-            .bind(&held.current_key)
-            .bind(&held.previous_key)
-            .bind(held.recorded_at)
-            .bind(held.frozen)
+            .bind(record.current.hex())
+            .bind(record.previous.map(Key::hex))
+            .bind(record.recorded_at)
+            .bind(matches!(after, Name::Frozen(_)))
             .bind(generation)
-            .bind(held.epoch_at)
-            .bind(entry.not_after)
+            .bind(record.epoch_at)
+            .bind(record.not_after)
         } else {
             sqlx::query(
                 "INSERT INTO site_enrollments
@@ -396,14 +388,14 @@ impl PgStore {
                       epoch_at)
                  VALUES ($1, NULL, $2, $3, $4, $5, $6, $7, $8)",
             )
-            .bind(held.id)
+            .bind(record.id)
             .bind(site_name)
-            .bind(&held.current_key)
+            .bind(record.current.hex())
             .bind(certs::spiffe_id(site_name))
-            .bind(held.recorded_at)
-            .bind(entry.reserved)
+            .bind(record.recorded_at)
+            .bind(record.origin == Origin::Bootstrap)
             .bind(generation)
-            .bind(held.epoch_at)
+            .bind(record.epoch_at)
         };
         written.execute(&mut **tx).await.map_err(backend)?;
         Ok(())
@@ -459,16 +451,11 @@ impl PgStore {
         .fetch_optional(&self.pool)
         .await
         .map_err(backend)?;
-        row.map(|row| {
-            Ok::<_, sqlx::Error>(super::EnrollmentRecord {
-                held: held_from(&row)?,
-                reserved: row.try_get("reserved")?,
-                renewed_at: row.try_get("renewed_at")?,
-                not_after: row.try_get("not_after")?,
-            })
-        })
-        .transpose()
-        .map_err(backend)
+        let Some(row) = row else {
+            return Ok(None);
+        };
+
+        Ok(name_from(&row)?.enrollment(row.try_get("renewed_at").map_err(backend)?))
     }
 
     /// Delete a name's record and record the name as deleted, in one statement.
@@ -525,18 +512,30 @@ impl PgStore {
     }
 }
 
-/// The renewal record in a `site_enrollments` row.
-fn held_from(row: &sqlx::postgres::PgRow) -> Result<Held, sqlx::Error> {
-    let generation: Option<i64> = row.try_get("seed_generation")?;
-    Ok(Held {
-        id: row.try_get("id")?,
-        current_key: row.try_get("public_key_sha256")?,
-        previous_key: row.try_get("previous_public_key_sha256")?,
-        recorded_at: row.try_get("recorded_at")?,
-        epoch_at: row.try_get("epoch_at")?,
-        frozen: row.try_get("frozen")?,
-        seed_generation: generation.and_then(|value| u64::try_from(value).ok()),
-    })
+/// The name in a `site_enrollments` row.
+fn name_from(row: &sqlx::postgres::PgRow) -> Result<Name, StoreError> {
+    let current: String = row.try_get("public_key_sha256").map_err(backend)?;
+    let previous: Option<String> = row.try_get("previous_public_key_sha256").map_err(backend)?;
+    let generation: Option<i64> = row.try_get("seed_generation").map_err(backend)?;
+    let record = Record {
+        id: row.try_get("id").map_err(backend)?,
+        origin: if row.try_get("reserved").map_err(backend)? {
+            Origin::Bootstrap
+        } else {
+            Origin::Invite
+        },
+        current: Key::parse(&current)?,
+        previous: previous.as_deref().map(Key::parse).transpose()?,
+        recorded_at: row.try_get("recorded_at").map_err(backend)?,
+        epoch_at: row.try_get("epoch_at").map_err(backend)?,
+        not_after: row.try_get("not_after").map_err(backend)?,
+        generation: generation.and_then(|value| u64::try_from(value).ok()),
+    };
+
+    if row.try_get("frozen").map_err(backend)? {
+        return Ok(Name::Frozen(record));
+    }
+    Ok(Name::Held(record))
 }
 
 /// Wrap any backend failure.
