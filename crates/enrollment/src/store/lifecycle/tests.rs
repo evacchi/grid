@@ -62,7 +62,7 @@ async fn follows(backend: &Backend) {
     assert_eq!(mints(backend).await, 512, "every mint ran");
     assert_eq!(redeems(backend).await, 128, "every redeem ran");
     assert_eq!(removals(backend).await, 16, "every revoke, expiry and delete ran");
-    assert_eq!(renewals(backend).await, 1280, "every renewal ran");
+    assert_eq!(renewals(backend).await, 1920, "every renewal ran");
     assert_eq!(seeds(backend).await, 146, "every seed ran");
 }
 
@@ -243,9 +243,9 @@ async fn removals(backend: &Backend) -> u32 {
     cases
 }
 
-/// Renewals of a held and a frozen record, by the keys, the leaf's age, the signer and the history.
+/// Renewals of a held and a frozen record, by the keys, the leaf's age, what `sign` returns and the history.
 async fn renewals(backend: &Backend) -> u32 {
-    let (certificate, not_after) = leaf();
+    let (readable, until) = leaf();
     let recorded_at = epoch().saturating_add(Duration::days(1));
     let second = Duration::seconds(1);
     let floor = epoch().saturating_sub(RECORD_SKEW);
@@ -258,14 +258,23 @@ async fn renewals(backend: &Backend) -> u32 {
         ceiling.saturating_add(second),
     ];
 
+    let signers = [
+        (Sign::Signed, readable.as_str(), until),
+        (Sign::Signed, UNREADABLE, None),
+        (Sign::Failed, "", None),
+    ];
+
     let mut cases = 0_u32;
     for (presented, requested) in pairs() {
         for (previous, frozen) in [(true, true), (true, false), (false, true), (false, false)] {
-            for (sign, enrolled) in SIGNS.into_iter().flat_map(|sign| [(sign, true), (sign, false)]) {
+            for ((sign, certificate, not_after), enrolled) in
+                signers.into_iter().flat_map(|signer| [(signer, true), (signer, false)])
+            {
                 for presented_not_before in leaves {
                     let record = name::Record {
                         previous: previous.then(|| key(PREVIOUS)),
                         recorded_at,
+                        not_after: Some(epoch()),
                         ..record()
                     };
                     let case = Case::new(backend, World::of(record, frozen)).await;
@@ -281,7 +290,7 @@ async fn renewals(backend: &Backend) -> u32 {
                         requested_key: case.text(requested),
                         presented_not_before,
                     };
-                    let signed = signing(sign, &case.text(requested), &certificate);
+                    let signed = signing(sign, &case.text(requested), certificate);
                     let wanted = renewed(case.store.renew_and_issue(&renewal, move || signed).await);
                     let after = case.name().await;
 
@@ -798,6 +807,9 @@ const OTHER: &str = "other";
 /// Every key a request can present or ask for.
 const KEYS: [&str; 4] = [CURRENT, PREVIOUS, OTHER, "another"];
 
+/// A certificate whose expiry no store can read.
+const UNREADABLE: &str = "unreadable";
+
 /// Both outcomes of signing.
 const SIGNS: [Sign; 2] = [Sign::Signed, Sign::Failed];
 
@@ -810,8 +822,7 @@ fn pairs() -> Vec<(&'static str, &'static str)> {
 
 /// The spec's key for a label: its position in [`KEYS`].
 fn key(label: &str) -> Key {
-    let position = KEYS.iter().position(|&known| known == label).unwrap_or(KEYS.len());
-    Key([u8::try_from(position).unwrap_or(u8::MAX); 32])
+    Key(KEYS.iter().position(|&known| known == label).unwrap_or(KEYS.len()))
 }
 
 /// The label [`key`] was made from.

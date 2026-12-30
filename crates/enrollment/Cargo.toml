@@ -43,7 +43,7 @@ sar = ["dep:kube", "dep:k8s-openapi"]
 # sar in code; the chart turns it on only under kube authz, since both need the API server.
 csr-record = ["dep:kube", "dep:k8s-openapi", "dep:pem"]
 bootstrap = ["dep:clap", "dep:kube", "dep:k8s-openapi", "dep:reqwest", "dep:grid-client", "dep:zeroize"]
-site-invite-controller = ["dep:kube", "dep:k8s-openapi", "dep:machine", "dep:pem", "dep:site-invite-api"]
+site-invite-controller = ["dep:kube", "dep:k8s-openapi", "dep:pem", "dep:site-invite-api"]
 
 [dependencies]
 grid-fips = { workspace = true, features = ["runtime"], optional = true }
@@ -55,7 +55,7 @@ futures = { workspace = true }
 clap = { workspace = true, optional = true, features = ["env"] }
 kube = { workspace = true, optional = true }
 k8s-openapi = { workspace = true, optional = true }
-machine = { path = "../machine", optional = true }
+machine = { path = "../machine" }
 pem = { workspace = true, optional = true }
 serde = { workspace = true }
 ring = { workspace = true, optional = true }
@@ -81,7 +81,6 @@ zeroize = { workspace = true, optional = true }
 workspace = true
 
 [dev-dependencies]
-machine = { path = "../machine" }
 tempfile = { workspace = true }
 reqwest = { workspace = true, features = ["rustls-no-provider"] }
 rustls = { workspace = true, features = ["ring"] }

@@ -16,13 +16,17 @@
 //!
 //! A state carries the data it holds, and a rule builds the next state's data,
 //! so the spec says what every event writes.
-#![expect(dead_code, reason = "a spec with no caller until the differential test")]
 
 use time::OffsetDateTime;
 
-/// A public key, as its SHA-256.
+mod memory;
+pub(super) mod run;
+#[cfg(test)]
+mod tests;
+
+/// A public key, by its place among those the step sees; only equality matters.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct Key(pub(super) [u8; 32]);
+pub(super) struct Key(pub(super) usize);
 
 /// Whether the token may enroll a name whose enrollment was deleted.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -101,6 +105,7 @@ pub(super) mod token {
         Revoke,
 
         /// The clock passes `expires_at`.
+        #[cfg_attr(not(test), expect(dead_code, reason = "no call: a store reads the clock"))]
         Expire,
     }
 
@@ -887,6 +892,3 @@ pub(super) mod name {
         }
     }
 }
-
-#[cfg(test)]
-mod tests;

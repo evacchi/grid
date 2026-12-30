@@ -1,4 +1,4 @@
-//! Which renewals and seeds a site's enrollment record admits, the same for every backend.
+//! Renewals and seeds of a site's enrollment record; `lifecycle` says which it admits.
 //! The caller has already proven possession of an unexpired leaf for the name.
 
 use time::{Duration, OffsetDateTime};
@@ -118,40 +118,6 @@ impl Refusal {
     }
 }
 
-/// Decide a renewal against the name's record.
-///
-/// # Errors
-///
-/// Returns the [`Refusal`] when the record does not admit the presented key.
-/// [`Refusal::Forked`] obliges the caller to freeze the record.
-pub fn decide(held: Option<&Held>, renewal: &Renewal) -> Result<RenewAction, Refusal> {
-    let held = held.ok_or(Refusal::UnknownSite)?;
-    if held.frozen {
-        return Err(Refusal::Frozen);
-    }
-    let rolls_back =
-        renewal.presented_key == held.current_key && held.previous_key.as_ref() == Some(&renewal.requested_key);
-    if renewal.requested_key == renewal.presented_key || rolls_back {
-        return Err(Refusal::KeyReused);
-    }
-    if renewal.presented_key == held.current_key {
-        return Ok(RenewAction::Rotate);
-    }
-    if held.previous_key.as_ref() == Some(&renewal.presented_key) && renewal.requested_key == held.current_key {
-        return Ok(RenewAction::Resign);
-    }
-    // A leaf from before a recovery, or from after a restored record, is not a fork.
-    if renewal.presented_not_before.saturating_add(RECORD_SKEW) < held.epoch_at {
-        return Err(Refusal::Superseded);
-    }
-    if renewal.presented_not_before > held.recorded_at.saturating_add(RECORD_SKEW) {
-        return Err(Refusal::RecordBehind);
-    }
-    // A site renews once per two thirds of a leaf's lifetime, so it never presents a
-    // still-valid leaf older than the one it replaced: any other key is a second holder.
-    Err(Refusal::Forked)
-}
-
 /// A reserved name's identity as bootstrap last vouched for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeedRecord {
@@ -186,30 +152,55 @@ pub enum Seeded {
     NotReserved,
 }
 
-/// What a seed does to a record, `held` with whether it is reserved.
-#[must_use]
-pub fn seed_decision(held: Option<(&Held, bool)>, seed: &SeedRecord) -> Seeded {
-    match held {
-        None => Seeded::Registered,
-        Some((_, false)) => Seeded::NotReserved,
-        Some((held, true)) if held.seed_generation.is_some_and(|applied| applied > seed.generation) => Seeded::Older,
-        Some((held, true)) if held.seed_generation == Some(seed.generation) => Seeded::Unchanged,
-        // A seed resets only to a key the record never held. Re-seeding the current key
-        // must not clear a freeze, and one read before the site renewed must not roll it back.
-        Some((held, true))
-            if held.current_key == seed.key_sha256 || held.previous_key.as_ref() == Some(&seed.key_sha256) =>
-        {
-            Seeded::Acknowledged
-        },
-        Some((held, true)) => Seeded::Reset {
-            replaced_key: held.current_key.clone(),
-        },
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        super::{
+            Issued,
+            lifecycle::{
+                History,
+                run::{self, Entry, Stored},
+            },
+        },
+        *,
+    };
+
+    /// What the rules answer a renewal for a key never enrolled, when signing succeeds.
+    fn decide(held: Option<&Held>, renewal: &Renewal) -> Result<RenewAction, Refusal> {
+        let issued = Issued {
+            site_name: String::new(),
+            certificate: String::new(),
+            spiffe_id: String::new(),
+            public_key_sha256: renewal.requested_key.clone(),
+        };
+        let before = stored(held.map(|held| (held, false)));
+        let ran = run::renew(&before, renewal, (History::New, OffsetDateTime::now_utc()), || {
+            Ok(issued)
+        })
+        .unwrap_or_else(|_| std::process::abort());
+
+        match ran.result {
+            Ok(renewed) => Ok(renewed.action),
+            Err(crate::store::StoreError::Refused(refusal)) => Err(refusal),
+            Err(_) => std::process::abort(),
+        }
+    }
+
+    /// What the rules answer a seed.
+    fn seed_decision(held: Option<(&Held, bool)>, seed: &SeedRecord) -> Seeded {
+        run::seed(&stored(held), seed, OffsetDateTime::now_utc())
+            .map_or_else(|_| std::process::abort(), |(_after, seeded)| seeded)
+    }
+
+    fn stored(held: Option<(&Held, bool)>) -> Stored {
+        held.map_or(Stored::Free, |(held, reserved)| {
+            Stored::Record(Entry {
+                held: held.clone(),
+                reserved,
+                not_after: None,
+            })
+        })
+    }
 
     fn renewal(presented: &str, requested: &str) -> Renewal {
         issued_at(
