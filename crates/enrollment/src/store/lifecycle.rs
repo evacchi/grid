@@ -13,7 +13,16 @@
 //! `*` only a token that opts in. One event moves both machines: a redeem that
 //! succeeds takes the token to `Spent` and the name to `Held`. Each machine
 //! reads the other's state as a fact.
+//!
+//! A state carries the data it holds, and a rule builds the next state's data,
+//! so the spec says what every event writes.
 #![expect(dead_code, reason = "a spec with no caller until the differential test")]
+
+use time::OffsetDateTime;
+
+/// A public key, as its SHA-256.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct Key(pub(super) [u8; 32]);
 
 /// Whether the token may enroll a name whose enrollment was deleted.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -37,7 +46,7 @@ pub(super) enum Sign {
 
 /// Whether the key the event would certify is in the enrolled-key history.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Key {
+pub(super) enum History {
     /// Never enrolled, under any name.
     New,
 
@@ -52,17 +61,18 @@ pub(super) enum Key {
 /// One site token, by identifier.
 pub(super) mod token {
     use machine::{Reason, step};
+    use uuid::Uuid;
 
     use super::{
-        Key::{self, Enrolled},
+        History::{self, Enrolled},
         OptIn::{self, Refuses},
         Sign::{self, Failed},
         name::Name::{self, Deleted, Frozen, Held},
     };
 
-    /// Where a token is.
+    /// Where a token is. Its row is fixed at mint; only the spender is written later.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub(in super::super) enum Token {
+    pub(super) enum Token {
         /// No row: never minted, revoked, or forfeited.
         Absent,
 
@@ -72,20 +82,20 @@ pub(super) mod token {
         /// A row, not redeemed, `expires_at` behind the clock.
         Expired,
 
-        /// A row with `redeemed_by` set.
-        Spent,
+        /// A row redeemed by this enrollment.
+        Spent(Uuid),
     }
 
     use Token::{Absent, Expired, Live, Spent};
 
     /// What happens to a token.
     #[derive(Clone, Copy, Debug)]
-    pub(in super::super) enum Event {
+    pub(super) enum Event {
         /// `mint_site_token` with this identifier.
         Mint,
 
-        /// `redeem_and_issue` with this token's digest.
-        Redeem,
+        /// `redeem_and_issue` with this token's digest, for a new enrollment with this identifier.
+        Redeem(Uuid),
 
         /// `revoke_site_token`.
         Revoke,
@@ -98,35 +108,35 @@ pub(super) mod token {
 
     /// What the rules read besides the token.
     #[derive(Clone, Copy, Debug)]
-    pub(in super::super) struct Facts {
+    pub(super) struct Facts {
         /// The state of the name the token pins.
-        pub(in super::super) name: Name,
+        pub(super) name: Name,
 
         /// Whether the token may enroll a deleted name.
-        pub(in super::super) opt_in: OptIn,
+        pub(super) opt_in: OptIn,
 
         /// Whether another token pins the same name.
-        pub(in super::super) pin: Pin,
+        pub(super) pin: Pin,
 
         /// Whether another token has the same digest.
-        pub(in super::super) digest: Digest,
+        pub(super) digest: Digest,
 
         /// Whether the minted `expires_at` is ahead of the clock.
-        pub(in super::super) expiry: Expiry,
+        pub(super) expiry: Expiry,
 
         /// Whether a mint of a held identifier repeats the held token.
-        pub(in super::super) retry: Retry,
+        pub(super) retry: Retry,
 
         /// What `sign` returned.
-        pub(in super::super) sign: Sign,
+        pub(super) sign: Sign,
 
         /// Whether the signed key was enrolled before.
-        pub(in super::super) key: Key,
+        pub(super) history: History,
     }
 
     /// Whether another token pins the same name.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub(in super::super) enum Pin {
+    pub(super) enum Pin {
         /// Another `Live` token pins it.
         Outstanding,
 
@@ -136,7 +146,7 @@ pub(super) mod token {
 
     /// Whether another token has the same digest.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub(in super::super) enum Digest {
+    pub(super) enum Digest {
         /// Some token row holds it.
         InUse,
 
@@ -146,7 +156,7 @@ pub(super) mod token {
 
     /// Whether the minted `expires_at` is ahead of the clock.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub(in super::super) enum Expiry {
+    pub(super) enum Expiry {
         /// Ahead.
         Ahead,
 
@@ -156,7 +166,7 @@ pub(super) mod token {
 
     /// Whether a mint of a held identifier repeats the held token.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub(in super::super) enum Retry {
+    pub(super) enum Retry {
         /// Every field equals the held row's.
         Same,
 
@@ -171,7 +181,7 @@ pub(super) mod token {
 
     /// What a token event did; the refusals are `StoreError` variants.
     #[derive(Clone, Copy, Debug, Eq, PartialEq, Reason)]
-    pub(in super::super) enum Reason {
+    pub(super) enum Reason {
         /// `Ok(token_id)`, a new row.
         #[reason(message = "site token minted")]
         Minted,
@@ -231,10 +241,16 @@ pub(super) mod token {
 
     /// The state `event` moves `token` to, given `facts`; `None` when `token` does not take `event`.
     #[step]
-    pub(in super::super) fn step(token: &Token, event: Event, facts: Facts) -> Option<Transition<Token, Reason>> {
+    pub(super) fn step(token: &Token, event: Event, facts: Facts) -> Option<Transition<Token, Reason>> {
         match token {
             Absent => match (event, facts) {
-                (Mint, Facts { name: Held | Frozen, .. }) => to(Absent, Reason::NameTaken),
+                (
+                    Mint,
+                    Facts {
+                        name: Held(_) | Frozen(_),
+                        ..
+                    },
+                ) => to(Absent, Reason::NameTaken),
                 (
                     Mint,
                     Facts {
@@ -247,7 +263,7 @@ pub(super) mod token {
                 (Mint, Facts { digest: InUse, .. }) => to(Absent, Reason::DigestInUse),
                 (Mint, Facts { expiry: Behind, .. }) => to(Expired, Reason::Minted),
                 (Mint, _) => to(Live, Reason::Minted),
-                (Redeem, _) => to(Absent, Reason::TokenInvalid),
+                (Redeem(_), _) => to(Absent, Reason::TokenInvalid),
                 (Revoke, _) => to(Absent, Reason::NotFound),
                 (Expire, _) => reject(),
             },
@@ -255,19 +271,25 @@ pub(super) mod token {
             Live => match (event, facts) {
                 (Mint, Facts { retry: Same, .. }) => to(Live, Reason::Retried),
                 (Mint, _) => to(Live, Reason::IdInUse),
-                (Redeem, Facts { name: Held | Frozen, .. }) => to(Live, Reason::NameTaken),
+                (
+                    Redeem(_),
+                    Facts {
+                        name: Held(_) | Frozen(_),
+                        ..
+                    },
+                ) => to(Live, Reason::NameTaken),
                 // A token that lost its name is removed, not kept for a retry.
                 (
-                    Redeem,
+                    Redeem(_),
                     Facts {
                         name: Deleted,
                         opt_in: Refuses,
                         ..
                     },
                 ) => to(Absent, Reason::NameDeleted),
-                (Redeem, Facts { sign: Failed, .. }) => to(Live, Reason::SignFailed),
-                (Redeem, Facts { key: Enrolled, .. }) => to(Live, Reason::KeyReused),
-                (Redeem, _) => to(Spent, Reason::Redeemed),
+                (Redeem(_), Facts { sign: Failed, .. }) => to(Live, Reason::SignFailed),
+                (Redeem(_), Facts { history: Enrolled, .. }) => to(Live, Reason::KeyReused),
+                (Redeem(enrollment), _) => to(Spent(enrollment), Reason::Redeemed),
                 (Revoke, _) => to(Absent, Reason::Revoked),
                 (Expire, _) => to(Expired, Reason::Lapsed),
             },
@@ -275,17 +297,17 @@ pub(super) mod token {
             Expired => match (event, facts) {
                 (Mint, Facts { retry: Same, .. }) => to(Expired, Reason::Retried),
                 (Mint, _) => to(Expired, Reason::IdInUse),
-                (Redeem, _) => to(Expired, Reason::TokenInvalid),
+                (Redeem(_), _) => to(Expired, Reason::TokenInvalid),
                 (Revoke, _) => to(Absent, Reason::Revoked),
                 (Expire, _) => reject(),
             },
 
-            Spent => match (event, facts) {
-                (Mint, Facts { retry: Same, .. }) => to(Spent, Reason::Retried),
-                (Mint, _) => to(Spent, Reason::IdInUse),
-                (Redeem, _) => to(Spent, Reason::TokenInvalid),
+            Spent(enrollment) => match (event, facts) {
+                (Mint, Facts { retry: Same, .. }) => to(Spent(*enrollment), Reason::Retried),
+                (Mint, _) => to(Spent(*enrollment), Reason::IdInUse),
+                (Redeem(_), _) => to(Spent(*enrollment), Reason::TokenInvalid),
                 // The row stays as issuance provenance.
-                (Revoke, _) => to(Spent, Reason::NotFound),
+                (Revoke, _) => to(Spent(*enrollment), Reason::NotFound),
                 (Expire, _) => reject(),
             },
         }
@@ -299,9 +321,11 @@ pub(super) mod token {
 /// One site name.
 pub(super) mod name {
     use machine::{Reason, step};
+    use uuid::Uuid;
 
     use super::{
-        Key::{self, Enrolled},
+        History::{self, Enrolled},
+        Key, OffsetDateTime,
         OptIn::{self, Refuses},
         Sign::{self, Failed},
         token::Token::{self, Absent, Expired, Spent},
@@ -309,7 +333,7 @@ pub(super) mod name {
 
     /// Where a name is.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub(in super::super) enum Name {
+    pub(super) enum Name {
         /// No record, never deleted.
         Free,
 
@@ -317,25 +341,63 @@ pub(super) mod name {
         Deleted,
 
         /// A record that admits renewals.
-        Held,
+        Held(Record),
 
         /// A record frozen by a fork.
-        Frozen,
+        Frozen(Record),
     }
 
     use Name::{Deleted, Free, Frozen, Held};
 
+    /// A name's enrollment record.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(super) struct Record {
+        /// The record's identifier, kept across renewals and seed resets.
+        pub(super) id: Uuid,
+
+        /// Who created the record.
+        pub(super) origin: Origin,
+
+        /// The key the latest issued leaf certifies.
+        pub(super) current: Key,
+
+        /// The key it replaced, kept so a renewal whose response was lost can retry.
+        pub(super) previous: Option<Key>,
+
+        /// When the record last took a new key.
+        pub(super) recorded_at: OffsetDateTime,
+
+        /// When this incarnation of the record began: its insert, or a seed reset.
+        pub(super) epoch_at: OffsetDateTime,
+
+        /// When the latest certificate issued for the name expires.
+        pub(super) not_after: Option<OffsetDateTime>,
+
+        /// The last bootstrap seed applied.
+        pub(super) generation: Option<u64>,
+    }
+
+    /// Who created a record; fixed for the record's life.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(super) enum Origin {
+        /// A redeemed token.
+        Invite,
+
+        /// A bootstrap seed: the name is reserved.
+        Bootstrap,
+    }
+
     /// What happens to a name.
     #[derive(Clone, Copy, Debug)]
-    pub(in super::super) enum Event {
+    pub(super) enum Event {
         /// `redeem_and_issue` with a token that pins this name.
-        Redeem,
-
-        /// `seed_reserved` for this name.
-        Seed,
+        Redeem(Enrollment),
 
         /// `renew_and_issue` for this name.
-        Renew,
+        Renew(Request),
+
+        /// `seed_reserved` for this name.
+        Seed(Seeding),
 
         /// `delete_enrollment`.
         Delete,
@@ -343,76 +405,88 @@ pub(super) mod name {
 
     use Event::{Delete, Redeem, Renew, Seed};
 
-    /// What the rules read besides the name.
+    /// A redeem: what the caller brings when the token is live and signing succeeds.
     #[derive(Clone, Copy, Debug)]
-    pub(in super::super) struct Facts {
+    pub(super) struct Enrollment {
+        /// The identifier of the record to create.
+        pub(super) id: Uuid,
+
+        /// The key the signed certificate certifies.
+        pub(super) key: Key,
+
+        /// When the signed certificate expires.
+        pub(super) not_after: Option<OffsetDateTime>,
+
+        /// The store's clock.
+        pub(super) at: OffsetDateTime,
+    }
+
+    /// A renewal.
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct Request {
+        /// The key the site asks to have certified next.
+        pub(super) key: Key,
+
+        /// When the newly signed certificate expires.
+        pub(super) not_after: Option<OffsetDateTime>,
+
+        /// The store's clock.
+        pub(super) at: OffsetDateTime,
+    }
+
+    /// A verified bootstrap seed.
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct Seeding {
+        /// The identifier of the record to create, if the name has none.
+        pub(super) id: Uuid,
+
+        /// The key bootstrap issued.
+        pub(super) key: Key,
+
+        /// Increases with every identity bootstrap issues.
+        pub(super) generation: u64,
+
+        /// The seeded leaf's `notBefore`.
+        pub(super) issued_at: OffsetDateTime,
+
+        /// The store's clock.
+        pub(super) at: OffsetDateTime,
+    }
+
+    /// What the rules read besides the name and the event.
+    #[derive(Clone, Copy, Debug)]
+    pub(super) struct Facts {
         /// Redeem: the state of the presented token.
-        pub(in super::super) token: Token,
+        pub(super) token: Token,
 
         /// Redeem: whether the token may enroll a deleted name.
-        pub(in super::super) opt_in: OptIn,
+        pub(super) opt_in: OptIn,
 
         /// Redeem, renew: what `sign` returned.
-        pub(in super::super) sign: Sign,
+        pub(super) sign: Sign,
 
-        /// Redeem, renew: whether the requested key was enrolled before.
-        pub(in super::super) key: Key,
+        /// Redeem, renew: whether the key to certify was enrolled before.
+        pub(super) history: History,
 
-        /// Seed: who created the record.
-        pub(in super::super) origin: Origin,
+        /// Renew: which of the record's keys the site connected with.
+        pub(super) connects_with: ConnectsWith,
 
-        /// Seed: the seed's generation against the record's.
-        pub(in super::super) generation: Generation,
-
-        /// Seed: whether the record holds the seed's key.
-        pub(in super::super) seeded: Seeded,
-
-        /// Renew: which of the record's keys the presented leaf certifies.
-        pub(in super::super) presented: Presented,
-
-        /// Renew: which key the request asks for.
-        pub(in super::super) requested: Requested,
+        /// Renew: which key the site asks for.
+        pub(super) asks_for: AsksFor,
 
         /// Renew: the presented leaf's `notBefore` against the record's times.
-        pub(in super::super) leaf: Leaf,
+        pub(super) leaf: Leaf,
+
+        /// Seed: the seed's generation against the record's.
+        pub(super) seed_age: SeedAge,
+
+        /// Seed: whether the record holds the seed's key.
+        pub(super) seed_key: SeedKey,
     }
 
-    /// Who created the record; fixed for the record's life.
+    /// Which of the record's keys the presented leaf certifies; the first that applies.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub(in super::super) enum Origin {
-        /// A redeemed token.
-        Token,
-
-        /// A bootstrap seed: the name is reserved.
-        Bootstrap,
-    }
-
-    /// The seed's generation against the one the record applied.
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub(in super::super) enum Generation {
-        /// Lower: a rollback or a replay.
-        Older,
-
-        /// Equal.
-        Same,
-
-        /// Higher, or the record applied none.
-        Newer,
-    }
-
-    /// Whether the record holds the seed's key.
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub(in super::super) enum Seeded {
-        /// As its current or its previous key.
-        Known,
-
-        /// As neither.
-        Unknown,
-    }
-
-    /// Which of the record's keys the presented leaf certifies.
-    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub(in super::super) enum Presented {
+    pub(super) enum ConnectsWith {
         /// The current key.
         Current,
 
@@ -425,9 +499,9 @@ pub(super) mod name {
 
     /// Which key the request asks for; the first that applies.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub(in super::super) enum Requested {
-        /// The presented key.
-        Presented,
+    pub(super) enum AsksFor {
+        /// The key it connected with.
+        SameKey,
 
         /// The record's current key.
         Current,
@@ -441,7 +515,7 @@ pub(super) mod name {
 
     /// The presented leaf's `notBefore` against the record, with `RECORD_SKEW` of slack.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub(in super::super) enum Leaf {
+    pub(super) enum Leaf {
         /// Before `epoch_at`: from an enrollment a recovery replaced.
         BeforeEpoch,
 
@@ -452,14 +526,37 @@ pub(super) mod name {
         AfterRecord,
     }
 
-    use Generation::{Older, Same};
+    /// The seed's generation against the one the record applied.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(super) enum SeedAge {
+        /// Lower: a rollback or a replay.
+        Older,
+
+        /// Equal.
+        Same,
+
+        /// Higher, or the record applied none.
+        Newer,
+    }
+
+    /// Whether the record holds the seed's key.
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub(super) enum SeedKey {
+        /// As its current or its previous key.
+        Known,
+
+        /// As neither.
+        Unknown,
+    }
+
     use Leaf::{AfterRecord, BeforeEpoch};
-    use Origin::Token as ByToken;
-    use Seeded::Known;
+    use Origin::{Bootstrap, Invite};
+    use SeedAge::{Older, Same};
+    use SeedKey::Known;
 
     /// What a name event did; the refusals are `StoreError`, `Refusal` and `Seeded` variants.
     #[derive(Clone, Copy, Debug, Eq, PartialEq, Reason)]
-    pub(in super::super) enum Reason {
+    pub(super) enum Reason {
         /// `Ok((enrollment_id, issued))`, a new record.
         #[reason(message = "site enrolled")]
         Redeemed,
@@ -492,7 +589,7 @@ pub(super) mod name {
         #[reason(message = "renewed with a new key")]
         Rotated,
 
-        /// `RenewAction::Resign`: record unchanged.
+        /// `RenewAction::Resign`: only the expiry moves.
         #[reason(message = "current key signed again")]
         Resigned,
 
@@ -546,146 +643,242 @@ pub(super) mod name {
     }
 
     /// The state `event` moves `name` to, given `facts`; `None` when `name` does not take `event`.
+    #[expect(clippy::too_many_lines, reason = "one match is the whole spec")]
     #[step]
-    pub(in super::super) fn step(name: &Name, event: Event, facts: Facts) -> Option<Transition<Name, Reason>> {
+    pub(super) fn step(name: &Name, event: Event, facts: Facts) -> Option<Transition<Name, Reason>> {
         match name {
             Free => match (event, facts) {
                 (
-                    Redeem,
+                    Redeem(_),
                     Facts {
-                        token: Absent | Expired | Spent,
+                        token: Absent | Expired | Spent(_),
                         ..
                     },
                 ) => to(Free, Reason::TokenInvalid),
-                (Redeem, Facts { sign: Failed, .. }) => to(Free, Reason::SignFailed),
-                (Redeem, Facts { key: Enrolled, .. }) => to(Free, Reason::KeyReused),
-                (Redeem, _) => to(Held, Reason::Redeemed),
-                (Seed, _) => to(Held, Reason::Registered),
-                (Renew, _) => to(Free, Reason::UnknownSite),
+                (Redeem(_), Facts { sign: Failed, .. }) => to(Free, Reason::SignFailed),
+                (Redeem(_), Facts { history: Enrolled, .. }) => to(Free, Reason::KeyReused),
+                (Redeem(new), _) => to(
+                    Held(Record {
+                        id: new.id,
+                        origin: Invite,
+                        current: new.key,
+                        previous: None,
+                        recorded_at: new.at,
+                        epoch_at: new.at,
+                        not_after: new.not_after,
+                        generation: None,
+                    }),
+                    Reason::Redeemed,
+                ),
+                (Seed(seed), _) => to(
+                    Held(Record {
+                        id: seed.id,
+                        origin: Bootstrap,
+                        current: seed.key,
+                        previous: None,
+                        recorded_at: seed.at,
+                        epoch_at: seed.issued_at,
+                        not_after: None,
+                        generation: Some(seed.generation),
+                    }),
+                    Reason::Registered,
+                ),
+                (Renew(_), _) => to(Free, Reason::UnknownSite),
                 (Delete, _) => to(Free, Reason::NotFound),
             },
 
             Deleted => match (event, facts) {
                 (
-                    Redeem,
+                    Redeem(_),
                     Facts {
-                        token: Absent | Expired | Spent,
+                        token: Absent | Expired | Spent(_),
                         ..
                     },
                 ) => to(Deleted, Reason::TokenInvalid),
-                (Redeem, Facts { opt_in: Refuses, .. }) => to(Deleted, Reason::NameDeleted),
-                (Redeem, Facts { sign: Failed, .. }) => to(Deleted, Reason::SignFailed),
-                (Redeem, Facts { key: Enrolled, .. }) => to(Deleted, Reason::KeyReused),
-                (Redeem, _) => to(Held, Reason::Redeemed),
+                (Redeem(_), Facts { opt_in: Refuses, .. }) => to(Deleted, Reason::NameDeleted),
+                (Redeem(_), Facts { sign: Failed, .. }) => to(Deleted, Reason::SignFailed),
+                (Redeem(_), Facts { history: Enrolled, .. }) => to(Deleted, Reason::KeyReused),
+                (Redeem(new), _) => to(
+                    Held(Record {
+                        id: new.id,
+                        origin: Invite,
+                        current: new.key,
+                        previous: None,
+                        recorded_at: new.at,
+                        epoch_at: new.at,
+                        not_after: new.not_after,
+                        generation: None,
+                    }),
+                    Reason::Redeemed,
+                ),
                 // A seed does not read the deleted names.
-                (Seed, _) => to(Held, Reason::Registered),
-                (Renew, _) => to(Deleted, Reason::UnknownSite),
+                (Seed(seed), _) => to(
+                    Held(Record {
+                        id: seed.id,
+                        origin: Bootstrap,
+                        current: seed.key,
+                        previous: None,
+                        recorded_at: seed.at,
+                        epoch_at: seed.issued_at,
+                        not_after: None,
+                        generation: Some(seed.generation),
+                    }),
+                    Reason::Registered,
+                ),
+                (Renew(_), _) => to(Deleted, Reason::UnknownSite),
                 (Delete, _) => to(Deleted, Reason::NotFound),
             },
 
-            Held => match (event, facts) {
+            Held(record) => match (event, facts) {
                 (
-                    Redeem,
+                    Redeem(_),
                     Facts {
-                        token: Absent | Expired | Spent,
+                        token: Absent | Expired | Spent(_),
                         ..
                     },
-                ) => to(Held, Reason::TokenInvalid),
-                (Redeem, _) => to(Held, Reason::NameTaken),
+                ) => to(Held(*record), Reason::TokenInvalid),
+                (Redeem(_), _) => to(Held(*record), Reason::NameTaken),
 
-                (Seed, Facts { origin: ByToken, .. }) => to(Held, Reason::NotReserved),
-                (Seed, Facts { generation: Older, .. }) => to(Held, Reason::SeedOlder),
-                (Seed, Facts { generation: Same, .. }) => to(Held, Reason::SeedUnchanged),
-                (Seed, Facts { seeded: Known, .. }) => to(Held, Reason::Acknowledged),
-                (Seed, _) => to(Held, Reason::Reset),
+                // The request names a key the record already holds, or one enrolled before.
+                (
+                    Renew(_),
+                    Facts {
+                        asks_for: AsksFor::SameKey,
+                        ..
+                    }
+                    | Facts {
+                        connects_with: ConnectsWith::Current,
+                        asks_for: AsksFor::Previous,
+                        ..
+                    }
+                    | Facts {
+                        connects_with: ConnectsWith::Current,
+                        history: Enrolled,
+                        ..
+                    },
+                ) => to(Held(*record), Reason::KeyReused),
 
-                // The request names a key the record already holds.
+                // Both renewals below sign a certificate first.
                 (
-                    Renew,
+                    Renew(_),
                     Facts {
-                        requested: Requested::Presented,
+                        connects_with: ConnectsWith::Current,
+                        sign: Failed,
                         ..
-                    },
-                ) => to(Held, Reason::KeyReused),
-                (
-                    Renew,
-                    Facts {
-                        presented: Presented::Current,
-                        requested: Requested::Previous,
-                        ..
-                    },
-                ) => to(Held, Reason::KeyReused),
-
-                // The current key rotates to a key never enrolled.
-                (
-                    Renew,
-                    Facts {
-                        presented: Presented::Current,
-                        key: Enrolled,
-                        ..
-                    },
-                ) => to(Held, Reason::KeyReused),
-                (
-                    Renew,
-                    Facts {
-                        presented: Presented::Current,
+                    }
+                    | Facts {
+                        connects_with: ConnectsWith::Previous,
+                        asks_for: AsksFor::Current,
                         sign: Failed,
                         ..
                     },
-                ) => to(Held, Reason::SignFailed),
+                ) => to(Held(*record), Reason::SignFailed),
+
+                // The current key rotates.
                 (
-                    Renew,
+                    Renew(request),
                     Facts {
-                        presented: Presented::Current,
+                        connects_with: ConnectsWith::Current,
                         ..
                     },
-                ) => to(Held, Reason::Rotated),
+                ) => to(
+                    Held(Record {
+                        current: request.key,
+                        previous: Some(record.current),
+                        recorded_at: request.at,
+                        not_after: request.not_after,
+                        ..*record
+                    }),
+                    Reason::Rotated,
+                ),
 
                 // The replaced key retries a renewal whose response was lost.
                 (
-                    Renew,
+                    Renew(request),
                     Facts {
-                        presented: Presented::Previous,
-                        requested: Requested::Current,
-                        sign: Failed,
+                        connects_with: ConnectsWith::Previous,
+                        asks_for: AsksFor::Current,
                         ..
                     },
-                ) => to(Held, Reason::SignFailed),
-                (
-                    Renew,
-                    Facts {
-                        presented: Presented::Previous,
-                        requested: Requested::Current,
-                        ..
-                    },
-                ) => to(Held, Reason::Resigned),
+                ) => to(
+                    Held(Record {
+                        not_after: request.not_after,
+                        ..*record
+                    }),
+                    Reason::Resigned,
+                ),
 
                 // Any other leaf: from another incarnation, or a second holder.
-                (Renew, Facts { leaf: BeforeEpoch, .. }) => to(Held, Reason::Superseded),
-                (Renew, Facts { leaf: AfterRecord, .. }) => to(Held, Reason::RecordBehind),
-                (Renew, _) => to(Frozen, Reason::Forked),
+                (Renew(_), Facts { leaf: BeforeEpoch, .. }) => to(Held(*record), Reason::Superseded),
+                (Renew(_), Facts { leaf: AfterRecord, .. }) => to(Held(*record), Reason::RecordBehind),
+                (Renew(_), _) => to(Frozen(*record), Reason::Forked),
+
+                (Seed(seed), _) => match (record, facts) {
+                    (Record { origin: Invite, .. }, _) => to(Held(*record), Reason::NotReserved),
+                    (_, Facts { seed_age: Older, .. }) => to(Held(*record), Reason::SeedOlder),
+                    (_, Facts { seed_age: Same, .. }) => to(Held(*record), Reason::SeedUnchanged),
+                    (_, Facts { seed_key: Known, .. }) => to(
+                        Held(Record {
+                            generation: Some(seed.generation),
+                            ..*record
+                        }),
+                        Reason::Acknowledged,
+                    ),
+                    (..) => to(
+                        Held(Record {
+                            current: seed.key,
+                            previous: None,
+                            recorded_at: seed.at,
+                            epoch_at: seed.issued_at,
+                            not_after: None,
+                            generation: Some(seed.generation),
+                            ..*record
+                        }),
+                        Reason::Reset,
+                    ),
+                },
 
                 (Delete, _) => to(Deleted, Reason::Removed),
             },
 
-            Frozen => match (event, facts) {
+            Frozen(record) => match (event, facts) {
                 (
-                    Redeem,
+                    Redeem(_),
                     Facts {
-                        token: Absent | Expired | Spent,
+                        token: Absent | Expired | Spent(_),
                         ..
                     },
-                ) => to(Frozen, Reason::TokenInvalid),
-                (Redeem, _) => to(Frozen, Reason::NameTaken),
+                ) => to(Frozen(*record), Reason::TokenInvalid),
+                (Redeem(_), _) => to(Frozen(*record), Reason::NameTaken),
 
-                (Seed, Facts { origin: ByToken, .. }) => to(Frozen, Reason::NotReserved),
-                (Seed, Facts { generation: Older, .. }) => to(Frozen, Reason::SeedOlder),
-                (Seed, Facts { generation: Same, .. }) => to(Frozen, Reason::SeedUnchanged),
-                (Seed, Facts { seeded: Known, .. }) => to(Frozen, Reason::Acknowledged),
-                // Only a seed for a key the record never held clears a freeze.
-                (Seed, _) => to(Held, Reason::Reset),
+                (Renew(_), _) => to(Frozen(*record), Reason::Frozen),
 
-                (Renew, _) => to(Frozen, Reason::Frozen),
+                (Seed(seed), _) => match (record, facts) {
+                    (Record { origin: Invite, .. }, _) => to(Frozen(*record), Reason::NotReserved),
+                    (_, Facts { seed_age: Older, .. }) => to(Frozen(*record), Reason::SeedOlder),
+                    (_, Facts { seed_age: Same, .. }) => to(Frozen(*record), Reason::SeedUnchanged),
+                    (_, Facts { seed_key: Known, .. }) => to(
+                        Frozen(Record {
+                            generation: Some(seed.generation),
+                            ..*record
+                        }),
+                        Reason::Acknowledged,
+                    ),
+                    // Only a seed for a key the record never held clears a freeze.
+                    (..) => to(
+                        Held(Record {
+                            current: seed.key,
+                            previous: None,
+                            recorded_at: seed.at,
+                            epoch_at: seed.issued_at,
+                            not_after: None,
+                            generation: Some(seed.generation),
+                            ..*record
+                        }),
+                        Reason::Reset,
+                    ),
+                },
+
                 (Delete, _) => to(Deleted, Reason::Removed),
             },
         }
@@ -694,16 +887,19 @@ pub(super) mod name {
 
 #[cfg(test)]
 mod tests {
-    use std::fmt::Write as _;
+    use std::collections::{HashMap, HashSet};
 
     use time::{Duration, OffsetDateTime};
     use uuid::Uuid;
 
-    use super::{Key, OptIn, Sign, name, token};
-    use crate::store::renewal::{self, Held, RECORD_SKEW, Refusal, RenewAction, Renewal, SeedRecord, Seeded};
+    use super::{History, Key, OptIn, Sign, name, token};
+    use crate::store::{
+        Inner, Issued, MemoryStore, StoreError,
+        renewal::{Held, RECORD_SKEW, Refusal, RenewAction, Renewal, SeedRecord, Seeded},
+    };
 
     #[test]
-    fn the_renew_rules_agree_with_decide() {
+    fn renewals_agree_with_the_memory_store() {
         let epoch = OffsetDateTime::UNIX_EPOCH.saturating_add(Duration::days(100));
         let recorded = epoch.saturating_add(Duration::days(1));
         let second = Duration::seconds(1);
@@ -721,59 +917,85 @@ mod tests {
             for requested in KEYS {
                 for previous in [Some(PREVIOUS), None] {
                     for frozen in [false, true] {
-                        for not_before in times {
-                            let held = Held {
-                                frozen,
-                                recorded_at: recorded,
-                                ..Held::new(Uuid::nil(), CURRENT.to_owned(), previous.map(str::to_owned), epoch)
-                            };
-                            let renewal = Renewal {
-                                site_name: "site".to_owned(),
-                                presented_key: presented.to_owned(),
-                                requested_key: requested.to_owned(),
-                                presented_not_before: not_before,
-                            };
-                            let state = if frozen { name::Name::Frozen } else { name::Name::Held };
-                            let decided = renewal::decide(Some(&held), &renewal);
-                            let wanted_state = if decided == Err(Refusal::Forked) {
-                                name::Name::Frozen
-                            } else {
-                                state
-                            };
-                            let wanted = match decided {
-                                Ok(RenewAction::Rotate) => name::Reason::Rotated,
-                                Ok(RenewAction::Resign) => name::Reason::Resigned,
-                                Err(Refusal::UnknownSite) => name::Reason::UnknownSite,
-                                Err(Refusal::KeyReused) => name::Reason::KeyReused,
-                                Err(Refusal::Forked) => name::Reason::Forked,
-                                Err(Refusal::Frozen) => name::Reason::Frozen,
-                                Err(Refusal::Superseded) => name::Reason::Superseded,
-                                Err(Refusal::RecordBehind) => name::Reason::RecordBehind,
-                            };
-                            let stepped = name::step(&state, name::Event::Renew, renew_facts(&held, &renewal));
-                            assert_eq!(
-                                stepped.map(|next| (next.state, next.reason)),
-                                Some((wanted_state, wanted)),
-                                "presented {presented}, requested {requested}, previous {previous:?}, frozen {frozen}, \
-                                 notBefore {not_before}"
-                            );
-                            cases = cases.saturating_add(1);
+                        for enrolled in [false, true] {
+                            for not_before in times {
+                                let held = Held {
+                                    frozen,
+                                    recorded_at: recorded,
+                                    ..Held::new(Uuid::nil(), CURRENT.to_owned(), previous.map(str::to_owned), epoch)
+                                };
+                                let renewal = Renewal {
+                                    site_name: SITE.to_owned(),
+                                    presented_key: presented.to_owned(),
+                                    requested_key: requested.to_owned(),
+                                    presented_not_before: not_before,
+                                };
+                                let history: HashSet<String> = if enrolled {
+                                    KEYS.iter().map(|&key| key.to_owned()).collect()
+                                } else {
+                                    HashSet::from([CURRENT.to_owned()])
+                                };
+                                let store = MemoryStore::default();
+                                store.restore(Inner {
+                                    issued_names: HashMap::from([(SITE.to_owned(), (held.clone(), false))]),
+                                    enrolled_keys: history.clone(),
+                                    ..Inner::default()
+                                });
+
+                                let result = store.renew_and_issue(&renewal, || Ok(cert(requested)));
+                                let wanted = match result {
+                                    Ok(renewed) if renewed.action == RenewAction::Rotate => name::Reason::Rotated,
+                                    Ok(_) => name::Reason::Resigned,
+                                    Err(StoreError::Refused(Refusal::KeyReused)) => name::Reason::KeyReused,
+                                    Err(StoreError::Refused(Refusal::Forked)) => name::Reason::Forked,
+                                    Err(StoreError::Refused(Refusal::Frozen)) => name::Reason::Frozen,
+                                    Err(StoreError::Refused(Refusal::Superseded)) => name::Reason::Superseded,
+                                    Err(StoreError::Refused(Refusal::RecordBehind)) => name::Reason::RecordBehind,
+                                    Err(_) => name::Reason::UnknownSite,
+                                };
+                                let after = projected(&store.snapshot());
+
+                                let facts = name::Facts {
+                                    history: if history.contains(requested) {
+                                        History::Enrolled
+                                    } else {
+                                        History::New
+                                    },
+                                    ..renew_facts(&held, &renewal)
+                                };
+                                let request = name::Request {
+                                    key: key(requested),
+                                    not_after: None,
+                                    at: clock(&after),
+                                };
+                                let before = state(&held, false, None);
+                                let stepped = name::step(&before, name::Event::Renew(request), facts);
+
+                                assert_eq!(
+                                    stepped.map(|next| (next.state, next.reason)),
+                                    Some((after, wanted)),
+                                    "presented {presented}, requested {requested}, previous {previous:?}, \
+                                     frozen {frozen}, enrolled {enrolled}, notBefore {not_before}"
+                                );
+                                cases = cases.saturating_add(1);
+                            }
                         }
                     }
                 }
             }
         }
-        assert_eq!(cases, 320, "every combination ran");
+        assert_eq!(cases, 640, "every combination ran");
     }
 
     #[test]
-    fn the_seed_rules_agree_with_seed_decision() {
-        let epoch = OffsetDateTime::UNIX_EPOCH;
+    fn seeds_agree_with_the_memory_store() {
+        let epoch = OffsetDateTime::UNIX_EPOCH.saturating_add(Duration::days(100));
+        let issued_at = epoch.saturating_add(Duration::days(7));
         let mut cases = 0_u32;
         for reserved in [false, true] {
             for applied in [None, Some(5)] {
                 for generation in [4, 5, 6] {
-                    for key in [CURRENT, PREVIOUS, OTHER] {
+                    for seeded in [CURRENT, PREVIOUS, OTHER] {
                         for previous in [Some(PREVIOUS), None] {
                             for frozen in [false, true] {
                                 let held = Held {
@@ -782,31 +1004,36 @@ mod tests {
                                     ..Held::new(Uuid::nil(), CURRENT.to_owned(), previous.map(str::to_owned), epoch)
                                 };
                                 let seed = SeedRecord {
-                                    site_name: "site".to_owned(),
-                                    key_sha256: key.to_owned(),
+                                    site_name: SITE.to_owned(),
+                                    key_sha256: seeded.to_owned(),
                                     generation,
-                                    issued_at: epoch,
+                                    issued_at,
                                 };
-                                let state = if frozen { name::Name::Frozen } else { name::Name::Held };
-                                let decided = renewal::seed_decision(Some((&held, reserved)), &seed);
-                                let wanted_state = if matches!(decided, Seeded::Reset { .. }) {
-                                    name::Name::Held
-                                } else {
-                                    state
+                                let store = MemoryStore::default();
+                                store.restore(Inner {
+                                    issued_names: HashMap::from([(SITE.to_owned(), (held.clone(), reserved))]),
+                                    not_after: HashMap::from([(SITE.to_owned(), epoch)]),
+                                    ..Inner::default()
+                                });
+
+                                let wanted = match store.seed_reserved(&seed) {
+                                    Ok(Seeded::Registered) => name::Reason::Registered,
+                                    Ok(Seeded::Reset { .. }) => name::Reason::Reset,
+                                    Ok(Seeded::Acknowledged) => name::Reason::Acknowledged,
+                                    Ok(Seeded::Unchanged) => name::Reason::SeedUnchanged,
+                                    Ok(Seeded::Older) => name::Reason::SeedOlder,
+                                    Ok(Seeded::NotReserved) | Err(_) => name::Reason::NotReserved,
                                 };
-                                let wanted = match decided {
-                                    Seeded::Registered => name::Reason::Registered,
-                                    Seeded::Reset { .. } => name::Reason::Reset,
-                                    Seeded::Acknowledged => name::Reason::Acknowledged,
-                                    Seeded::Unchanged => name::Reason::SeedUnchanged,
-                                    Seeded::Older => name::Reason::SeedOlder,
-                                    Seeded::NotReserved => name::Reason::NotReserved,
-                                };
-                                let stepped = name::step(&state, name::Event::Seed, seed_facts(&held, reserved, &seed));
+                                let after = projected(&store.snapshot());
+
+                                let before = state(&held, reserved, Some(epoch));
+                                let event = name::Event::Seed(seeding(&seed, &after));
+                                let stepped = name::step(&before, event, seed_facts(&held, &seed));
+
                                 assert_eq!(
                                     stepped.map(|next| (next.state, next.reason)),
-                                    Some((wanted_state, wanted)),
-                                    "reserved {reserved}, applied {applied:?}, seed {generation}, key {key}, \
+                                    Some((after, wanted)),
+                                    "reserved {reserved}, applied {applied:?}, seed {generation}, key {seeded}, \
                                      previous {previous:?}, frozen {frozen}"
                                 );
                                 cases = cases.saturating_add(1);
@@ -820,30 +1047,52 @@ mod tests {
     }
 
     #[test]
-    fn the_token_rules_print() {
-        let mut text = String::from(HEADER);
-        for row in token::table() {
-            line(&mut text, row.from, row.on, row.when, row.to, row.reason.code());
-        }
+    fn a_seed_registers_a_free_and_a_deleted_name() {
+        let seed = SeedRecord {
+            site_name: SITE.to_owned(),
+            key_sha256: OTHER.to_owned(),
+            generation: 1,
+            issued_at: OffsetDateTime::UNIX_EPOCH,
+        };
+        for (before, deleted) in [(name::Name::Free, false), (name::Name::Deleted, true)] {
+            let store = MemoryStore::default();
+            store.restore(Inner {
+                deleted_names: if deleted {
+                    HashSet::from([SITE.to_owned()])
+                } else {
+                    HashSet::new()
+                },
+                ..Inner::default()
+            });
 
-        println!("{text}\n{}", token::MERMAID);
-        assert!(text.lines().count() > HEADER.lines().count(), "the token step has rules");
+            let seeded = store.seed_reserved(&seed).ok();
+            let after = projected(&store.snapshot());
+            let event = name::Event::Seed(seeding(&seed, &after));
+            let stepped = name::step(&before, event, base());
+
+            assert_eq!(seeded, Some(Seeded::Registered), "{before:?} registers");
+            assert_eq!(
+                stepped.map(|next| (next.state, next.reason)),
+                Some((after, name::Reason::Registered)),
+                "{before:?}"
+            );
+        }
     }
 
     #[test]
-    fn the_name_rules_print() {
-        let mut text = String::from(HEADER);
-        for row in name::table() {
-            line(&mut text, row.from, row.on, row.when, row.to, row.reason.code());
-        }
-
-        println!("{text}\n{}", name::MERMAID);
-        assert!(text.lines().count() > HEADER.lines().count(), "the name step has rules");
+    fn the_rules_tabulate() {
+        assert!(!name::table().is_empty(), "the name step has rules");
+        assert!(!token::table().is_empty(), "the token step has rules");
+        assert!(name::MERMAID.contains("Held --> Frozen"), "a fork freezes");
+        assert!(token::MERMAID.contains("Live --> Spent"), "a redeem spends");
     }
 
     // -----------------------------------------------------------------------
     // Test Utilities
     // -----------------------------------------------------------------------
+
+    /// The site every case is about.
+    const SITE: &str = "site";
 
     /// The record's current key.
     const CURRENT: &str = "current";
@@ -857,40 +1106,112 @@ mod tests {
     /// Every key a request can present or ask for.
     const KEYS: [&str; 4] = [CURRENT, PREVIOUS, OTHER, "another"];
 
+    /// The spec's key for a store key: its position in [`KEYS`].
+    fn key(label: &str) -> Key {
+        let position = KEYS.iter().position(|&known| known == label).unwrap_or(KEYS.len());
+        Key([u8::try_from(position).unwrap_or(u8::MAX); 32])
+    }
+
+    /// A stand-in for the signed leaf, certifying `key`.
+    fn cert(key: &str) -> Issued {
+        Issued {
+            site_name: String::new(),
+            certificate: String::new(),
+            spiffe_id: String::new(),
+            public_key_sha256: key.to_owned(),
+        }
+    }
+
+    /// The spec's state for a store record.
+    fn state(held: &Held, reserved: bool, not_after: Option<OffsetDateTime>) -> name::Name {
+        let record = name::Record {
+            id: held.id,
+            origin: if reserved {
+                name::Origin::Bootstrap
+            } else {
+                name::Origin::Invite
+            },
+            current: key(&held.current_key),
+            previous: held.previous_key.as_deref().map(key),
+            recorded_at: held.recorded_at,
+            epoch_at: held.epoch_at,
+            not_after,
+            generation: held.seed_generation,
+        };
+
+        if held.frozen {
+            name::Name::Frozen(record)
+        } else {
+            name::Name::Held(record)
+        }
+    }
+
+    /// The spec's state for [`SITE`] in a store.
+    fn projected(inner: &Inner) -> name::Name {
+        match inner.issued_names.get(SITE) {
+            Some((held, reserved)) => state(held, *reserved, inner.not_after.get(SITE).copied()),
+            None if inner.deleted_names.contains(SITE) => name::Name::Deleted,
+            None => name::Name::Free,
+        }
+    }
+
+    /// The clock the store wrote with, read back from the record.
+    fn clock(after: &name::Name) -> OffsetDateTime {
+        match after {
+            name::Name::Held(record) | name::Name::Frozen(record) => record.recorded_at,
+            name::Name::Free | name::Name::Deleted => OffsetDateTime::UNIX_EPOCH,
+        }
+    }
+
+    /// The seed event, with the identifier and clock the store used.
+    fn seeding(seed: &SeedRecord, after: &name::Name) -> name::Seeding {
+        let id = match after {
+            name::Name::Held(record) | name::Name::Frozen(record) => record.id,
+            name::Name::Free | name::Name::Deleted => Uuid::nil(),
+        };
+
+        name::Seeding {
+            id,
+            key: key(&seed.key_sha256),
+            generation: seed.generation,
+            issued_at: seed.issued_at,
+            at: clock(after),
+        }
+    }
+
     /// Facts no renew or seed rule reads.
     fn base() -> name::Facts {
         name::Facts {
             token: token::Token::Absent,
             opt_in: OptIn::Refuses,
             sign: Sign::Signed,
-            key: Key::New,
-            origin: name::Origin::Token,
-            generation: name::Generation::Newer,
-            seeded: name::Seeded::Unknown,
-            presented: name::Presented::Stray,
-            requested: name::Requested::Other,
+            history: History::New,
+            connects_with: name::ConnectsWith::Stray,
+            asks_for: name::AsksFor::Other,
             leaf: name::Leaf::Within,
+            seed_age: name::SeedAge::Newer,
+            seed_key: name::SeedKey::Unknown,
         }
     }
 
     /// What the renew rules read from a record and a request.
     fn renew_facts(held: &Held, renewal: &Renewal) -> name::Facts {
         let previous = held.previous_key.as_ref();
-        let presented = if renewal.presented_key == held.current_key {
-            name::Presented::Current
+        let connects_with = if renewal.presented_key == held.current_key {
+            name::ConnectsWith::Current
         } else if previous == Some(&renewal.presented_key) {
-            name::Presented::Previous
+            name::ConnectsWith::Previous
         } else {
-            name::Presented::Stray
+            name::ConnectsWith::Stray
         };
-        let requested = if renewal.requested_key == renewal.presented_key {
-            name::Requested::Presented
+        let asks_for = if renewal.requested_key == renewal.presented_key {
+            name::AsksFor::SameKey
         } else if renewal.requested_key == held.current_key {
-            name::Requested::Current
+            name::AsksFor::Current
         } else if previous == Some(&renewal.requested_key) {
-            name::Requested::Previous
+            name::AsksFor::Previous
         } else {
-            name::Requested::Other
+            name::AsksFor::Other
         };
         let leaf = if renewal.presented_not_before.saturating_add(RECORD_SKEW) < held.epoch_at {
             name::Leaf::BeforeEpoch
@@ -901,36 +1222,30 @@ mod tests {
         };
 
         name::Facts {
-            presented,
-            requested,
+            connects_with,
+            asks_for,
             leaf,
             ..base()
         }
     }
 
     /// What the seed rules read from a record and a seed.
-    fn seed_facts(held: &Held, reserved: bool, seed: &SeedRecord) -> name::Facts {
-        let generation = match held.seed_generation {
-            Some(applied) if applied > seed.generation => name::Generation::Older,
-            Some(applied) if applied == seed.generation => name::Generation::Same,
-            _ => name::Generation::Newer,
+    fn seed_facts(held: &Held, seed: &SeedRecord) -> name::Facts {
+        let seed_age = match held.seed_generation {
+            Some(applied) if applied > seed.generation => name::SeedAge::Older,
+            Some(applied) if applied == seed.generation => name::SeedAge::Same,
+            _ => name::SeedAge::Newer,
         };
         let known = held.current_key == seed.key_sha256 || held.previous_key.as_ref() == Some(&seed.key_sha256);
 
         name::Facts {
-            origin: if reserved { name::Origin::Bootstrap } else { name::Origin::Token },
-            generation,
-            seeded: if known { name::Seeded::Known } else { name::Seeded::Unknown },
+            seed_age,
+            seed_key: if known {
+                name::SeedKey::Known
+            } else {
+                name::SeedKey::Unknown
+            },
             ..base()
         }
-    }
-
-    /// The Markdown table header.
-    const HEADER: &str = "| From | On | When | To | Result |\n|---|---|---|---|---|\n";
-
-    /// Append one rule as a Markdown row.
-    fn line(text: &mut String, from: &[&str], on: &str, when: &str, to: &str, code: &str) {
-        writeln!(text, "| {} | {on} | {when} | {to} | {code} |", from.join(", "))
-            .unwrap_or_else(|_| std::process::abort());
     }
 }
