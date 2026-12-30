@@ -1,4 +1,4 @@
-//! The token and name lifecycle the stores implement, as two `#[step]` machines.
+//! The token and name lifecycle the stores implement, as two `machine!` specs.
 //!
 //! ```text
 //!   token                                    name

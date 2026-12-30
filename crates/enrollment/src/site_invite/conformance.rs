@@ -12,7 +12,7 @@ use site_invite_api::SiteInvite;
 use status_harness::{FakeApi, Observed, invariants};
 
 use super::{
-    Context, InviteState,
+    Context, InviteState, MintRefusal,
     lifecycle::{Event, Facts, Lifetime, MERMAID, TokenRow, TokenSecret, step, table},
     reconcile,
 };
@@ -517,7 +517,10 @@ fn ruled(state: InviteState, facts: Facts, rival: bool) -> InviteState {
         return read;
     }
     let outcome = if rival {
-        Event::MintRefused("TokenOutstanding", "")
+        Event::MintRefused(MintRefusal {
+            reason: "TokenOutstanding",
+            message: "",
+        })
     } else {
         Event::Minted
     };
@@ -533,7 +536,14 @@ fn a_retired_invite_takes_no_event() {
         token_secret: TokenSecret::Held,
     };
     for state in [InviteState::Expired, InviteState::Redeemed, InviteState::Revoked] {
-        for event in [Event::Reconcile, Event::Minted, Event::MintRefused("NameTaken", "")] {
+        for event in [
+            Event::Reconcile,
+            Event::Minted,
+            Event::MintRefused(MintRefusal {
+                reason: "NameTaken",
+                message: "",
+            }),
+        ] {
             assert!(
                 step(&state, event, facts).is_none(),
                 "{state:?} is terminal for {event:?}"

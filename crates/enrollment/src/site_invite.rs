@@ -68,7 +68,16 @@ enum InviteState {
     /// Token was removed before redemption.
     Revoked,
     /// The signer refused to mint: `NameTaken`, `TokenOutstanding` or `NameDeleted`.
-    Refused(&'static str, &'static str),
+    Refused(MintRefusal),
+}
+
+/// What the invite's conditions say of a refused mint.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct MintRefusal {
+    /// The condition reason.
+    reason: &'static str,
+    /// The condition message.
+    message: &'static str,
 }
 
 /// One condition as `(type, status, reason, message)`.
@@ -86,7 +95,7 @@ impl InviteState {
                 ("Issued", "False", "AwaitingRequest", "No enrollment request yet"),
                 ("Available", "False", "Minting", "Invite token mint is pending"),
             ],
-            Self::Refused(reason, message) => [
+            Self::Refused(MintRefusal { reason, message }) => [
                 ("Minted", "False", reason, message),
                 ("Redeemed", "False", "AwaitingRequest", "Invite token was not minted"),
                 ("Issued", "False", "AwaitingRequest", "No enrollment request yet"),
@@ -131,7 +140,7 @@ impl InviteState {
         };
         let ready = match self {
             Self::Pending => ("Ready", "False", "Pending", "Invite token mint is pending"),
-            Self::Refused(_, message) => ("Ready", "False", "Pending", message),
+            Self::Refused(MintRefusal { message, .. }) => ("Ready", "False", "Pending", message),
             Self::Ready => ("Ready", "True", "Ready", "Invite token is ready"),
             Self::Expired => ("Ready", "False", "Expired", "Invite token expired"),
             Self::Redeemed => ("Ready", "False", "Redeemed", "Invite token was redeemed"),
@@ -143,18 +152,18 @@ impl InviteState {
     /// The event for a signer refusal at mint, `None` for any other failure.
     const fn refused(error: &crate::StoreError) -> Option<Event> {
         match error {
-            crate::StoreError::NameTaken => Some(Event::MintRefused(
-                "NameTaken",
-                "Another member already holds this name",
-            )),
-            crate::StoreError::TokenOutstanding => Some(Event::MintRefused(
-                "TokenOutstanding",
-                "A live invite token already pins this site name",
-            )),
-            crate::StoreError::NameDeleted => Some(Event::MintRefused(
-                "NameDeleted",
-                "This name's enrollment was deleted; set allowDeletedName to reuse it",
-            )),
+            crate::StoreError::NameTaken => Some(Event::MintRefused(MintRefusal {
+                reason: "NameTaken",
+                message: "Another member already holds this name",
+            })),
+            crate::StoreError::TokenOutstanding => Some(Event::MintRefused(MintRefusal {
+                reason: "TokenOutstanding",
+                message: "A live invite token already pins this site name",
+            })),
+            crate::StoreError::NameDeleted => Some(Event::MintRefused(MintRefusal {
+                reason: "NameDeleted",
+                message: "This name's enrollment was deleted; set allowDeletedName to reuse it",
+            })),
             crate::StoreError::NotFound
             | crate::StoreError::KeyReused
             | crate::StoreError::KeyMismatch
