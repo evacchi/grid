@@ -11,7 +11,11 @@ use kube::{Api, runtime::controller::Action};
 use site_invite_api::SiteInvite;
 use status_harness::{FakeApi, Observed, invariants};
 
-use super::{Context, reconcile};
+use super::{
+    Context, InviteState,
+    lifecycle::{Event, Facts, Lifetime, MERMAID, TokenRow, TokenSecret, step, table},
+    reconcile,
+};
 use crate::{AppState, GridAdmins, SharedCa, auth::digest, authz::Authorizer, store::Store};
 
 /// The namespace invite Secrets land in.
@@ -406,5 +410,139 @@ async fn an_invite_restarted_before_its_mint_mints() {
     assert_eq!(
         ready["reason"], "Ready",
         "a missing row reads as not minted, not revoked"
+    );
+}
+
+/// Every state, row, lifetime and Secret a reconcile can find, with and without a rival token:
+/// the conditions it writes are those of the state the rules name.
+#[tokio::test]
+async fn every_reconcile_agrees_with_the_rules() {
+    let mut cases = 0_u32;
+    for state in [None, Some(InviteState::Pending), Some(InviteState::Ready)] {
+        for token_row in [TokenRow::Missing, TokenRow::Unspent, TokenRow::Spent] {
+            for lifetime in [Lifetime::Running, Lifetime::Over] {
+                for token_secret in [TokenSecret::Held, TokenSecret::Gone] {
+                    for rival in [false, true] {
+                        // A rival cannot mint beside the invite's own row, and an invite with no
+                        // status gets a new Secret when it has none.
+                        let impossible = (rival && token_row != TokenRow::Missing)
+                            || (state.is_none() && token_secret == TokenSecret::Gone);
+                        if impossible {
+                            continue;
+                        }
+
+                        let facts = Facts {
+                            token_row,
+                            lifetime,
+                            token_secret,
+                        };
+                        let (api, ctx) = found(state, facts, rival).await;
+                        let invite: SiteInvite =
+                            serde_json::from_value(api.get(PATH).expect("invite stored")).expect("invite parses");
+                        let result = reconcile(Arc::new(invite), Arc::clone(&ctx)).await;
+
+                        let wanted = ruled(state.unwrap_or(InviteState::Pending), facts, rival);
+                        let case = format!("{state:?}, {facts:?}, rival {rival}: {wanted:?}");
+                        let rows: Vec<_> = wanted
+                            .facts()
+                            .into_iter()
+                            .chain(wanted.rest())
+                            .map(|(type_, status, reason, _message)| (type_, status, reason))
+                            .collect();
+                        let observed = api.observe(PATH).expect("invite stored");
+                        status_harness::diff::status_matches(&observed, &rows).expect(&case);
+                        assert_eq!(
+                            result.is_err(),
+                            matches!(wanted, InviteState::Refused(..)),
+                            "only a refusal is an error: {case}"
+                        );
+                        let retired = !matches!(wanted, InviteState::Ready | InviteState::Refused(..));
+                        assert_eq!(
+                            api.get(SECRET).is_none(),
+                            retired,
+                            "a retired invite drops its Secret: {case}"
+                        );
+                        cases = cases.saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(cases, 40, "every possible combination ran");
+}
+
+/// A service holding an invite in `state`, `None` for no status yet, under `facts`.
+async fn found(state: Option<InviteState>, facts: Facts, rival: bool) -> (FakeApi, Arc<Context>) {
+    let (api, ctx) = seeded();
+    drop(rounds(&api, &ctx, 2).await);
+    match facts.token_row {
+        TokenRow::Missing => revoke(&api, &ctx).await,
+        TokenRow::Unspent => {},
+        TokenRow::Spent => redeem(&api, &ctx).await,
+    }
+    if rival {
+        pin_site_d(&ctx).await;
+    }
+    if facts.lifetime == Lifetime::Over {
+        lapse(&api);
+        api.edit(PATH, false, |invite| {
+            invite["status"]["expiresAt"] = "2020-01-01T00:00:00Z".into();
+        });
+    }
+    if facts.token_secret == TokenSecret::Gone {
+        api.remove(SECRET);
+    }
+    api.edit(PATH, false, |invite| match state {
+        None => drop(invite.as_object_mut().expect("an object").remove("status")),
+        Some(InviteState::Ready) => {},
+        Some(_) => {
+            let conditions = invite["status"]["conditions"].as_array_mut().expect("conditions");
+            let ready = conditions
+                .iter_mut()
+                .find(|condition| condition["type"] == "Ready")
+                .expect("Ready");
+            ready["status"] = "False".into();
+            ready["reason"] = "Pending".into();
+        },
+    });
+    (api, ctx)
+}
+
+/// Where the rules take an invite in one reconcile, through its mint when it reaches one.
+fn ruled(state: InviteState, facts: Facts, rival: bool) -> InviteState {
+    let read = step(&state, Event::Reconcile, facts)
+        .expect("an open invite reconciles")
+        .state;
+    if !matches!(read, InviteState::Pending | InviteState::Ready) {
+        return read;
+    }
+    let outcome = if rival {
+        Event::MintRefused("TokenOutstanding", "")
+    } else {
+        Event::Minted
+    };
+
+    step(&read, outcome, facts).expect("a mint has an outcome").state
+}
+
+#[test]
+fn a_retired_invite_takes_no_event() {
+    let facts = Facts {
+        token_row: TokenRow::Unspent,
+        lifetime: Lifetime::Running,
+        token_secret: TokenSecret::Held,
+    };
+    for state in [InviteState::Expired, InviteState::Redeemed, InviteState::Revoked] {
+        for event in [Event::Reconcile, Event::Minted, Event::MintRefused("NameTaken", "")] {
+            assert!(
+                step(&state, event, facts).is_none(),
+                "{state:?} is terminal for {event:?}"
+            );
+        }
+    }
+    assert!(!table().is_empty(), "the rules tabulate");
+    assert!(
+        MERMAID.contains("Ready --> Redeemed"),
+        "an enrollment spends a ready invite"
     );
 }
