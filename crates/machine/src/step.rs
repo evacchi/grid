@@ -8,8 +8,8 @@
 //! ```
 
 use proc_macro2::TokenStream;
-use quote::quote;
-use syn::{Expr, ExprCall, ExprMatch, ExprTuple, ItemFn, spanned::Spanned as _};
+use quote::{quote, quote_spanned};
+use syn::{Expr, ExprCall, ExprMatch, ExprTuple, FnArg, ItemFn, Type, spanned::Spanned as _};
 
 /// Expand `#[step]` on `function`: the function itself, once checked.
 ///
@@ -21,11 +21,43 @@ pub(crate) fn expand(function: &ItemFn) -> syn::Result<TokenStream> {
         return Err(syn::Error::new(function.block.span(), "a step's body is one `match`"));
     };
     rules(body)?;
+    let named = facts(function).map(named);
 
     Ok(quote! {
         #[deny(unreachable_patterns)]
         #function
+
+        #named
     })
+}
+
+/// The type of the facts, when the step takes any.
+fn facts(function: &ItemFn) -> Option<&Type> {
+    let FnArg::Typed(facts) = function.sig.inputs.iter().nth(2)? else {
+        return None;
+    };
+
+    Some(&facts.ty)
+}
+
+/// Fails the build when `facts` lack `#[derive(Facts)]`, saying to add it.
+fn named(facts: &Type) -> TokenStream {
+    quote_spanned! {facts.span()=>
+        /// The facts derive `Facts`: each field is named after its type.
+        const _: () = {
+            /// What facts without the derive resolve to; the derive's own constant wins over it.
+            #[expect(dead_code, reason = "used only when the facts lack the derive")]
+            trait Underived {
+                /// Fails the build with what to add.
+                const NAMED_BY_TYPE: () =
+                    panic!("add `#[derive(Facts)]` to the step's facts: each field is named after its type");
+            }
+
+            impl<Facts> Underived for Facts {}
+
+            <#facts>::NAMED_BY_TYPE
+        };
+    }
 }
 
 /// Check a `match` and the ones nested in it.
@@ -202,10 +234,10 @@ mod tests {
             }
         };
 
-        assert_eq!(
-            expanded(step.clone()),
-            Ok(quote! { #[deny(unreachable_patterns)] #step }.to_string()),
-            "a checked step only gains the lint"
+        let checked = quote! { #[deny(unreachable_patterns)] #step }.to_string();
+        assert!(
+            expanded(step).is_ok_and(|expanded| expanded.starts_with(&checked)),
+            "a checked step keeps its rules"
         );
     }
 

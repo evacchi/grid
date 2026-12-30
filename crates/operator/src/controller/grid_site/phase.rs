@@ -9,7 +9,7 @@
 //! `*` the `GridNetwork` controller writes `Discovered`. `step` holds every rule;
 //! `facts` computes what the rules read from a site.
 
-use machine::step;
+use machine::{Facts, step};
 
 use super::{gossip_address_refused, is_declared, needs_probe};
 use crate::{
@@ -33,7 +33,7 @@ pub(super) enum Event {
 }
 
 /// What the rules read from a site, computed before the step.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Facts)]
 pub(super) struct Facts {
     /// Whether the site skips discovery.
     pub(super) declaration: Declaration,

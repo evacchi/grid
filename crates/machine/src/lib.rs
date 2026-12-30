@@ -18,7 +18,7 @@
 //! reads nothing but its arguments. It leaves the function as written.
 //!
 //! ```
-//! use machine::step;
+//! use machine::{Facts, step};
 //!
 //! #[derive(Clone, Copy, Debug, PartialEq)]
 //! enum Door {
@@ -35,7 +35,7 @@
 //!     Unlocked,
 //! }
 //!
-//! #[derive(Clone, Copy)]
+//! #[derive(Clone, Copy, Facts)]
 //! struct Facts {
 //!     lock: Lock,
 //! }
@@ -68,6 +68,9 @@
 //! );
 //! ```
 //!
+//! `#[derive(Facts)]` names each fact after its type, `lock: Lock`, so a rule reads the same
+//! wherever it is written. A step refuses facts without it.
+//!
 //! A step that accepts every event returns `(State, Reason)`, with no `Option`.
 //!
 //! A state may carry data. An arm builds the next state's from fields, literals and
@@ -89,6 +92,8 @@
 //! }
 //! ```
 
+/// `#[derive(Facts)]`.
+mod facts;
 /// `#[step]`.
 mod step;
 
@@ -105,6 +110,17 @@ pub fn step(attr: TokenStream, item: TokenStream) -> TokenStream {
 
     let function = syn::parse_macro_input!(item as syn::ItemFn);
     step::expand(&function)
+        .unwrap_or_else(|error| error.to_compile_error())
+        .into()
+}
+
+/// Require every field of a step's facts to be named after its type, e.g. `asks_for: AsksFor`.
+///
+/// A fact's type then identifies its field. `#[step]` refuses facts that do not derive this.
+#[proc_macro_derive(Facts)]
+pub fn derive_facts(input: TokenStream) -> TokenStream {
+    let input = syn::parse_macro_input!(input as syn::DeriveInput);
+    facts::expand(&input)
         .unwrap_or_else(|error| error.to_compile_error())
         .into()
 }

@@ -67,7 +67,7 @@ pub(super) enum History {
 
 /// One site token, by identifier.
 pub(super) mod token {
-    use machine::step;
+    use machine::{Facts, step};
     use uuid::Uuid;
 
     use super::{
@@ -115,7 +115,7 @@ pub(super) mod token {
     /// What the rules read besides the token.
     ///
     /// An event sets the facts its rules read; the defaults fill the others.
-    #[derive(Clone, Copy, Debug, Default)]
+    #[derive(Clone, Copy, Debug, Default, Facts)]
     pub(super) struct Facts {
         /// The state of the name the token pins.
         pub(super) name: Name,
@@ -338,7 +338,7 @@ pub(super) mod token {
 
 /// One site name.
 pub(super) mod name {
-    use machine::step;
+    use machine::{Facts, step};
     use uuid::Uuid;
 
     use super::{
@@ -472,7 +472,7 @@ pub(super) mod name {
     /// What the rules read besides the name and the event.
     ///
     /// An event sets the facts its rules read; the defaults fill the others.
-    #[derive(Clone, Copy, Debug, Default)]
+    #[derive(Clone, Copy, Debug, Default, Facts)]
     pub(super) struct Facts {
         /// Redeem: the state of the presented token.
         pub(super) token: Token,

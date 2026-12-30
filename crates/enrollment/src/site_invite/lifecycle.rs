@@ -14,7 +14,7 @@
 //!
 //! The token machine in `store::lifecycle` says what the store's row does meanwhile.
 
-use machine::step;
+use machine::{Facts, step};
 
 use super::{
     InviteState::{self, Expired, Pending, Ready, Redeemed, Refused, Revoked},
@@ -39,7 +39,7 @@ pub(super) enum Event {
 }
 
 /// What the rules read besides the invite, computed before the step.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Facts)]
 pub(super) struct Facts {
     /// The invite's token in the store.
     pub(super) token_row: TokenRow,

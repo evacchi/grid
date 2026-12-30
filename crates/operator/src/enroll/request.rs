@@ -15,7 +15,7 @@
 //! answer is known. A process that dies while `Sent` or `Resent` therefore reads back
 //! `Unanswered`, and sends the same request again.
 
-use machine::step;
+use machine::{Facts, step};
 
 // ---------------------------------------------------------------------------
 // States
@@ -87,7 +87,7 @@ pub(super) enum Answer {
 }
 
 /// What the rules read of a request found in its Secret, computed before the step.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, Facts)]
 pub(super) struct Facts {
     /// Whether it was made for this site, grid CA and invite.
     pub(super) made_for: MadeFor,

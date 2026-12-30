@@ -14,7 +14,7 @@
 //! `Busy` is a zero while the engine answers. The EPP counts endpoints whose metrics are
 //! fresh, so a saturated engine whose /metrics answers late reads as zero while it serves.
 
-use machine::step;
+use machine::{Facts, step};
 
 // ---------------------------------------------------------------------------
 // States
@@ -61,7 +61,7 @@ pub(super) enum Count {
 }
 
 /// What the rules read besides the count, computed before the step.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Facts)]
 pub(super) struct Facts {
     /// Whether the engine answered a request lately.
     pub(super) engine: Engine,

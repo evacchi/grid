@@ -13,7 +13,7 @@
 //! Learning also ends without a batch: when it expires, when a complete response omits the
 //! provider, or when its site publishes past it. `Provider::disqualify` does those.
 
-use machine::step;
+use machine::{Facts, step};
 
 // ---------------------------------------------------------------------------
 // States
@@ -44,7 +44,7 @@ pub(super) enum Event {
 }
 
 /// What the rules read of a batch and its provider, computed before the step.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Facts)]
 pub(super) struct Facts {
     /// Where the publication falls among those seen.
     pub(super) order: Order,
